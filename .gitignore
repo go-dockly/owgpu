@@ -1,0 +1,3 @@
+*.bin
+/draw_test
+.DS_Store

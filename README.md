@@ -1,0 +1,47 @@
+# owgpu
+
+What our Odin programs on WebGPU (`vendor:wgpu`) have in common: a device, a window and basic drawing. It knows nothing of the programs that use it.
+
+| Package | What |
+|---|---|
+| `gpu/` | the device and surface; submit, read back a buffer or a texture |
+| `window/` | a GLFW window, its keyboard and mouse, its frames; a hidden one for pictures and checks |
+| `draw/` | lit meshes and flat shapes with depth (`solid.odin`), lines, rectangles and text in points (`canvas.odin`), a UI toolkit's triangles (`mesh.odin`), render targets, cameras |
+
+Used by [osplat](https://github.com/go-dockly/osplat) (`gpu/`, `draw/mesh.odin`), [commandos](https://github.com/go-dockly/commandos) and sandtable.
+
+## Use
+
+Check it out beside the program and import it by path:
+
+```
+dev/
+  owgpu/
+  commandos/     import "../owgpu/window"
+```
+
+`window/window.odin` begins with the loop a program needs.
+
+## Toolchain
+
+- **Odin** `dev-2026-11:9a699168` with wgpu-native **v29.0.1.1**; any other release panics with "wgpu-native version mismatch". The release zips have no top folder, and Odin looks under `vendor/wgpu/lib/<release name>/`:
+  ```
+  cd "$(odin root)/vendor/wgpu/lib"
+  for v in release debug; do
+    curl -fLO https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-macos-aarch64-$v.zip
+    unzip -oq wgpu-macos-aarch64-$v.zip -d wgpu-macos-aarch64-$v && rm wgpu-macos-aarch64-$v.zip
+  done
+  ```
+- **GLFW**: `brew install glfw`.
+- **Linux**: build Odin at the same commit (`llvm-18-dev`), the `wgpu-linux-x86_64-*` zips, `bash build_stb.sh` in `vendor/stb/src`; without a GPU, Mesa's lavapipe under Xvfb.
+
+`.github/actions/setup` does the Linux part in CI, for the programs' too.
+
+## Test
+
+```
+for p in gpu window draw; do odin check $p -no-entry-point -vet -strict-style; done
+odin test draw
+```
+
+The font in `assets/fonts` is JetBrains Mono, under the OFL beside it.
