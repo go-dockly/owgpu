@@ -186,9 +186,13 @@ solid_init :: proc(g: ^gpu.Device) -> (s: Solid, ok: bool) {
 			return s, false
 		}
 	}
-	// texels as they are, repeated: at the art's resolution a texture is
-	// smaller than its pixels, and the palette takes the rest
-	s.sampler = wgpu.DeviceCreateSampler(g.device, &{label = "solid", addressModeU = .Repeat, addressModeV = .Repeat, maxAnisotropy = 1})
+	// repeated; near by the texels as they are, from afar their averages
+	// (solid_mips), so that a pixel covering many shows what they come to and
+	// not the one it happens to hit
+	s.sampler = wgpu.DeviceCreateSampler(g.device, &{
+		label = "solid", addressModeU = .Repeat, addressModeV = .Repeat,
+		minFilter = .Linear, mipmapFilter = .Linear, lodMaxClamp = 32, maxAnisotropy = 1,
+	})
 	s.white = solid_texture(g, &s, 1, 1, {{255, 255, 255, 255}})
 	return s, true
 }
@@ -234,14 +238,85 @@ solid_mesh_free :: proc(m: ^Solid_Mesh) {
 	m^ = {}
 }
 
+// A texture's next smaller size.
+Mip :: struct {
+	w, h:   u32,
+	texels: [][4]u8,
+}
+
+// A texture halved again and again down to 1 x 1, each texel the average of
+// those under it: of their light, so fine patterns get no darker, and by their
+// alpha, so what is cut out lends no colour to its edges. Where alpha is all
+// or nothing (grilles, leaves) every size keeps the share that is there, which
+// plain averages thin out until fs_cut drops it all.
+solid_mips :: proc(w, h: u32, texels: [][4]u8, allocator := context.allocator) -> []Mip {
+	out := make([dynamic]Mip, allocator)
+	there, between := 0, 0
+	for t in texels[:w * h] {
+		if t.a >= 128 do there += 1
+		if t.a > 8 && t.a < 247 do between += 1
+	}
+	cut := there < int(w * h) && between * 10 < int(w * h)
+
+	from := Mip{w, h, texels}
+	for from.w > 1 || from.h > 1 {
+		to := Mip{w = max(from.w / 2, 1), h = max(from.h / 2, 1)}
+		to.texels = make([][4]u8, to.w * to.h, allocator)
+		for y in 0 ..< to.h do for x in 0 ..< to.w {
+			// two by two, three where a side is odd
+			light: [3]f32
+			alpha, n: f32
+			for fy in y * from.h / to.h ..< (y + 1) * from.h / to.h do for fx in x * from.w / to.w ..< (x + 1) * from.w / to.w {
+				t := from.texels[fy * from.w + fx]
+				a := f32(t.a)
+				c := [3]f32{f32(t.r), f32(t.g), f32(t.b)}
+				light += c * c * a // near enough to undoing sRGB's curve
+				alpha += a
+				n += 1
+			}
+			if alpha > 0 do light /= alpha
+			for c, i in light do to.texels[y * to.w + x][i] = u8(math.sqrt(c) + 0.5)
+			to.texels[y * to.w + x].a = u8(alpha / n + 0.5)
+		}
+		append(&out, to)
+		from = to
+	}
+	if cut do for m in out do keep_share(m.texels, f32(there) / f32(w * h))
+	return out[:]
+}
+
+// Alphas scaled so that this share of them is half or more.
+@(private = "file")
+keep_share :: proc(texels: [][4]u8, share: f32) {
+	count: [256]int
+	for t in texels do count[t.a] += 1
+	want := max(int(share * f32(len(texels)) + 0.5), 1 if share > 0 else 0)
+	least, have := 255, count[255]
+	for ; least > 1 && have < want; have += count[least] do least -= 1
+	// many have the same: without those, if that is nearer
+	if before := have - count[least]; before > 0 && want - before < have - want do least += 1
+	for &t in texels do t.a = u8(min(int(t.a) * 128 / least, 255))
+}
+
+solid_mips_free :: proc(mips: []Mip) {
+	for m in mips do delete(m.texels)
+	delete(mips)
+}
+
 // w x h texels, straight alpha.
 solid_texture :: proc(g: ^gpu.Device, s: ^Solid, w, h: u32, texels: [][4]u8) -> (t: Solid_Texture) {
 	assert(len(texels) >= int(w * h))
+	mips := solid_mips(w, h, texels)
+	defer solid_mips_free(mips)
 	t.texture = wgpu.DeviceCreateTexture(g.device, &{
 		label = "solid", usage = {.TextureBinding, .CopyDst}, dimension = ._2D,
-		size = {w, h, 1}, format = .RGBA8Unorm, mipLevelCount = 1, sampleCount = 1,
+		size = {w, h, 1}, format = .RGBA8Unorm, mipLevelCount = u32(len(mips) + 1), sampleCount = 1,
 	})
-	wgpu.QueueWriteTexture(g.queue, &{texture = t.texture}, raw_data(texels), uint(w * h * 4), &{bytesPerRow = w * 4, rowsPerImage = h}, &{w, h, 1})
+	write :: proc(g: ^gpu.Device, t: wgpu.Texture, level: int, m: Mip) {
+		wgpu.QueueWriteTexture(g.queue, &{texture = t, mipLevel = u32(level)}, raw_data(m.texels), uint(m.w * m.h * 4), &{bytesPerRow = m.w * 4, rowsPerImage = m.h}, &{m.w, m.h, 1})
+	}
+	write(g, t.texture, 0, {w, h, texels})
+	for m, i in mips do write(g, t.texture, i + 1, m)
 	t.view = wgpu.TextureCreateView(t.texture, nil)
 	e := [2]wgpu.BindGroupEntry{{binding = 0, textureView = t.view}, {binding = 1, sampler = s.sampler}}
 	t.group = wgpu.DeviceCreateBindGroup(g.device, &{label = "solid texture", layout = s.bgl[1], entryCount = len(e), entries = &e[0]})

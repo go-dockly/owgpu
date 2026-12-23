@@ -7,7 +7,7 @@ What our Odin programs on WebGPU (`vendor:wgpu`) have in common: a device, a win
 | `gpu/` | the device and surface; submit, read back a buffer or a texture |
 | `window/` | a GLFW window, its keyboard and mouse, its frames; a hidden one for pictures and checks |
 | `glb/` | `.glb` models as triangles, without a GPU: in one piece, or `apart`, with their nodes and the clips that move them |
-| `draw/` | lit meshes and flat shapes with depth (`solid.odin`), lines, rectangles and text in points (`canvas.odin`), a UI toolkit's triangles (`mesh.odin`), render targets, cameras |
+| `draw/` | lit meshes, their textures averaged from afar, and flat shapes with depth (`solid.odin`), lines, rectangles and text in points (`canvas.odin`), a UI toolkit's triangles (`mesh.odin`), render targets, cameras |
 
 Used by [osplat](https://github.com/go-dockly/osplat) (`gpu/`, `draw/mesh.odin`), [commandos](https://github.com/go-dockly/commandos), [sandtable](https://github.com/go-dockly/sandtable) and [sandbox](https://github.com/go-dockly/sandbox).
 

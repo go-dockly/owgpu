@@ -60,3 +60,57 @@ see_through_shapes_are_kept_apart :: proc(t: ^testing.T) {
 	shape_box_edges(&s, 0, 1, 255)
 	testing.expect_value(t, len(s.lines), 24)
 }
+
+@(test)
+mips_halve_down_to_one :: proc(t: ^testing.T) {
+	texels := make([][4]u8, 12 * 5)
+	defer delete(texels)
+	for &c in texels do c = {200, 100, 50, 255}
+	mips := solid_mips(12, 5, texels)
+	defer solid_mips_free(mips)
+	sizes := [][2]u32{{6, 2}, {3, 1}, {1, 1}}
+	testing.expect_value(t, len(mips), len(sizes))
+	for m, i in mips {
+		testing.expect_value(t, [2]u32{m.w, m.h}, sizes[i])
+		for c in m.texels do testing.expect_value(t, c, [4]u8{200, 100, 50, 255}) // one colour stays it
+	}
+	testing.expect_value(t, len(solid_mips(1, 1, texels, context.temp_allocator)), 0)
+}
+
+// Black and white squares give the grey that shines half as bright, not 128.
+@(test)
+mips_average_light :: proc(t: ^testing.T) {
+	mips := solid_mips(2, 2, {{0, 0, 0, 255}, {255, 255, 255, 255}, {255, 255, 255, 255}, {0, 0, 0, 255}})
+	defer solid_mips_free(mips)
+	testing.expect_value(t, mips[0].texels[0], [4]u8{180, 180, 180, 255})
+}
+
+// Red leaves over a quarter of it, on nothing that is green.
+@(test)
+mips_of_a_cut_out_keep_its_share_and_colour :: proc(t: ^testing.T) {
+	N :: 64
+	texels := make([][4]u8, N * N)
+	defer delete(texels)
+	seed := u32(1)
+	for &c in texels {
+		seed ~= seed << 13
+		seed ~= seed >> 17
+		seed ~= seed << 5
+		c = {200, 30, 30, 255} if seed >> 30 == 0 else {0, 255, 0, 0}
+	}
+	mips := solid_mips(N, N, texels)
+	defer solid_mips_free(mips)
+	for m in mips {
+		there := 0
+		for c in m.texels {
+			if c.a >= 128 do there += 1
+			if c.a > 0 do testing.expect_value(t, [3]u8{c.r, c.g, c.b}, [3]u8{200, 30, 30})
+		}
+		if m.w >= 8 do testing.expectf(t, abs(f32(there) / f32(len(m.texels)) - 0.25) < 0.07, "%v x %v: %v", m.w, m.h, there)
+		testing.expectf(t, there > 0, "%v x %v: all gone", m.w, m.h)
+	}
+
+	glass := solid_mips(2, 2, {{9, 9, 9, 100}, {9, 9, 9, 100}, {9, 9, 9, 140}, {9, 9, 9, 100}}) // see-through, not cut out
+	defer solid_mips_free(glass)
+	testing.expect_value(t, glass[0].texels[0].a, 110)
+}
