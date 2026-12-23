@@ -13,5 +13,5 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup
-      - run: for p in gpu window draw; do odin check $p -no-entry-point -vet -strict-style; done
-      - run: odin test draw
+      - run: for p in gpu window draw glb; do odin check $p -no-entry-point -vet -strict-style; done
+      - run: odin test draw && odin test glb

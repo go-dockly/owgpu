@@ -6,6 +6,7 @@ What our Odin programs on WebGPU (`vendor:wgpu`) have in common: a device, a win
 |---|---|
 | `gpu/` | the device and surface; submit, read back a buffer or a texture |
 | `window/` | a GLFW window, its keyboard and mouse, its frames; a hidden one for pictures and checks |
+| `glb/` | `.glb` models as triangles, without a GPU: in one piece, or `apart`, with their nodes and the clips that move them |
 | `draw/` | lit meshes and flat shapes with depth (`solid.odin`), lines, rectangles and text in points (`canvas.odin`), a UI toolkit's triangles (`mesh.odin`), render targets, cameras |
 
 Used by [osplat](https://github.com/go-dockly/osplat) (`gpu/`, `draw/mesh.odin`), [commandos](https://github.com/go-dockly/commandos), [sandtable](https://github.com/go-dockly/sandtable) and [sandbox](https://github.com/go-dockly/sandbox).
@@ -33,7 +34,7 @@ dev/
   done
   ```
 - **GLFW**: `brew install glfw`.
-- **cgltf**, for sandtable and sandbox, does not come built: `sh "$(odin root)/vendor/cgltf/src/build_cgltf.sh"`, once.
+- **cgltf**, for `glb/` (commandos, sandtable) and sandbox, does not come built: `sh "$(odin root)/vendor/cgltf/src/build_cgltf.sh"`, once.
 - **Linux**: build Odin at the same commit (`llvm-18-dev`), the `wgpu-linux-x86_64-*` zips, `bash build_stb.sh` in `vendor/stb/src`; without a GPU, Mesa's lavapipe under Xvfb.
 
 `.github/actions/setup` does the Linux part in CI, for the programs' too.
@@ -41,8 +42,9 @@ dev/
 ## Test
 
 ```
-for p in gpu window draw; do odin check $p -no-entry-point -vet -strict-style; done
+for p in gpu window draw glb; do odin check $p -no-entry-point -vet -strict-style; done
 odin test draw
+odin test glb
 ```
 
 The font in `assets/fonts` is JetBrains Mono, under the OFL beside it.
