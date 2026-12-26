@@ -25,7 +25,11 @@ Device :: struct {
 	adapter_name:   string,
 	has_float_atomics: bool, // ShaderFloat32Atomic requested, for the training backward
 	has_timestamps: bool, // timestamp queries, for per-pass GPU times in the benchmark
+	has_subgroups:  bool, // Subgroup requested: subgroupAdd and the like in compute shaders
 }
+
+@(private = "file")
+MAX_FEATURES :: 3 // the most pick_features asks for
 
 // Callbacks run on the C side; they need an Odin context to print.
 main_ctx: runtime.Context
@@ -132,9 +136,9 @@ take_limits :: proc(g: ^Device, opts: Options) -> (ok: bool) {
 }
 
 // The optional features the adapter has, to request with the device:
-// timestamp queries and f32 atomics.
+// timestamp queries, f32 atomics and subgroups.
 @(private = "file")
-pick_features :: proc(g: ^Device, opts: Options) -> (features: [2]wgpu.FeatureName, n_features: int) {
+pick_features :: proc(g: ^Device, opts: Options) -> (features: [MAX_FEATURES]wgpu.FeatureName, n_features: int) {
 	if wgpu.AdapterHasFeature(g.adapter, .TimestampQuery) {
 		features[n_features] = .TimestampQuery
 		n_features += 1
@@ -148,12 +152,19 @@ pick_features :: proc(g: ^Device, opts: Options) -> (features: [2]wgpu.FeatureNa
 		n_features += 1
 		g.has_float_atomics = true
 	}
-	// Subgroups (Apple's SIMD-group operations) would let the sort rank keys
-	// with a few votes instead of workgroup barriers; not requested yet.
+	// Subgroups (Apple's SIMD groups): a sum or a vote over the threads that run
+	// together, without a workgroup barrier. .Subgroup, wgpu-native's own name:
+	// it does not know WebGPU's .Subgroups & answers no to it on every adapter.
+	// Metal with Apple7+ or Mac2, Vulkan 1.1 with the operations.
+	if wgpu.AdapterHasFeature(g.adapter, .Subgroup) {
+		features[n_features] = .Subgroup
+		n_features += 1
+		g.has_subgroups = true
+	}
 	if opts.verbose do fmt.printfln(
 		"features: timestamp queries %s, subgroups %s, f32 atomics %s",
 		"yes" if g.has_timestamps else "no (benchmark will report frame times only)",
-		"yes" if wgpu.AdapterHasFeature(g.adapter, .Subgroups) else "no",
+		"yes" if g.has_subgroups else "no",
 		"yes" if g.has_float_atomics else "no",
 	)
 	return
@@ -161,7 +172,7 @@ pick_features :: proc(g: ^Device, opts: Options) -> (features: [2]wgpu.FeatureNa
 
 // The device, with the limits and features chosen, and its queue.
 @(private = "file")
-request_device :: proc(g: ^Device, features: [2]wgpu.FeatureName, n_features: int) -> (ok: bool) {
+request_device :: proc(g: ^Device, features: [MAX_FEATURES]wgpu.FeatureName, n_features: int) -> (ok: bool) {
 	features := features
 	Device_Reply :: struct {
 		done:    bool,
