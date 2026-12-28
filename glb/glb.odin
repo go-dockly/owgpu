@@ -76,7 +76,12 @@ load :: proc(path: string, apart := false) -> (m: Model, err: string) {
 	if res = cgltf.validate(data); res != .success do return {}, fmt.tprintf("damaged (%v)", res)
 
 	m.images = make([]Image, len(data.images))
+	used := make([]bool, len(data.images), context.temp_allocator) // as a base colour: nothing else is drawn
+	for &mat in data.materials do if mat.has_pbr_metallic_roughness {
+		if t := mat.pbr_metallic_roughness.base_color_texture.texture; t != nil && t.image_ != nil do used[cgltf.image_index(data, t.image_)] = true
+	}
 	for &im, i in data.images {
+		if !used[i] do continue
 		read: bool
 		m.images[i], read = load_image(&im, filepath.dir(path))
 		if !read do fmt.eprintfln("model %s: image %d cannot be read, drawn without it", path, i)
