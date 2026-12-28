@@ -19,8 +19,10 @@ import "../gpu"
 
 CANVAS_TTF :: #load("../assets/fonts/JetBrainsMono-Regular.ttf") // OFL, assets/fonts/OFL.txt
 
-// The characters there are, beside ASCII. Another one prints as '?'.
-CANVAS_RUNES :: "°²×·–—…→←↑↓±≈"
+// The characters there are, beside ASCII and Latin's letters with their marks
+// (U+00A0 to U+017F: names of places and files, as Henryków). Another one
+// prints as '?'.
+CANVAS_RUNES :: "–—…→←↑↓≈"
 
 @(private = "file")
 Font :: struct {
@@ -160,6 +162,7 @@ font_of :: proc(c: ^Canvas, size: f32) -> ^Font {
 
 	runes := make([dynamic]rune, context.temp_allocator)
 	for r in 32 ..= 126 do append(&runes, rune(r))
+	for r in 0xa0 ..= 0x17f do append(&runes, rune(r))
 	for r in CANVAS_RUNES do append(&runes, r)
 	packed := make([]tt.packedchar, len(runes), context.temp_allocator)
 	for side := i32(128); side <= 4096; side *= 2 {
