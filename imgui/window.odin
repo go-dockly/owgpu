@@ -103,8 +103,7 @@ has_keyboard :: proc() -> bool {
 input :: proc(io: ^im.IO) {
 	// ImGuiMod_Ctrl, _Shift, _Alt, _Super; before the keys they go with
 	alt := window.down(.LEFT_ALT) || window.down(.RIGHT_ALT)
-	super := window.down(.LEFT_SUPER) || window.down(.RIGHT_SUPER)
-	for on, i in ([]bool{window.ctrl_down(), window.shift_down(), alt, super}) do im.IO_AddKeyEvent(io, im.Key(i32(4096) << u32(i)), on)
+	for on, i in ([]bool{window.ctrl_down(), window.shift_down(), alt, window.super_down()}) do im.IO_AddKeyEvent(io, im.Key(i32(4096) << u32(i)), on)
 	for k in window.Key {
 		if window.pressed(k) do im.IO_AddKeyEvent(io, key_of(k), true)
 		if window.released(k) do im.IO_AddKeyEvent(io, key_of(k), false)

@@ -16,7 +16,9 @@ package window
 // (f.w x f.h pixels), so lines and text are sharp on a Retina screen.
 //
 // A key or button that went down and up between two frames counts as down for
-// one frame: a tap on a trackpad can be shorter than a frame.
+// one frame: a tap on a trackpad can be shorter than a frame. And shift, ctrl
+// and cmd count as down for the frame of a key or button pressed with them,
+// also if they are up again by then: ctrl+S is over soon, a frame may not be.
 
 import "base:runtime"
 import "core:fmt"
@@ -74,6 +76,7 @@ state: struct {
 	size:      [2]f32, // points
 	keys:      [KEYS]Held,
 	buttons:   [Button]Held,
+	with:      Modifiers, // held as a key or button of this frame went down
 	tapped:    [dynamic]Key,
 	mouse:     [2]f32,
 	moved:     [2]f32,
@@ -97,6 +100,11 @@ Held :: struct {
 	down, pressed, released: bool,
 }
 
+@(private)
+Modifiers :: struct {
+	shift, ctrl, super: bool,
+}
+
 // The window and its device; what went wrong is printed. The device is the
 // package's, until close.
 open :: proc(title: cstring, w, h: i32, opts := Options{vsync = true}) -> (g: ^gpu.Device, ok: bool) {
@@ -117,6 +125,7 @@ open :: proc(title: cstring, w, h: i32, opts := Options{vsync = true}) -> (g: ^g
 	glfw.SetMouseButtonCallback(state.handle, proc "c" (_: glfw.WindowHandle, button, action, mods: i32) {
 		if button < 0 || button > i32(max(Button)) do return
 		set(&state.buttons[Button(button)], action != glfw.RELEASE)
+		if action == glfw.PRESS do pressed_with(mods)
 	})
 	glfw.SetScrollCallback(state.handle, proc "c" (_: glfw.WindowHandle, dx, dy: f64) {
 		state.wheel += {f32(dx), f32(dy)}
@@ -161,7 +170,7 @@ close :: proc() {
 poll :: proc() -> bool {
 	for &k in state.keys do k.pressed, k.released = false, false
 	for &b in state.buttons do b.pressed, b.released = false, false
-	state.wheel = {}
+	state.wheel, state.with = {}, {}
 	clear(&state.typed)
 	for p in state.dropped do delete(p)
 	clear(&state.dropped)
@@ -209,15 +218,24 @@ set :: proc "contextless" (h: ^Held, down: bool) {
 on_key :: proc "c" (_: glfw.WindowHandle, key, scancode, action, mods: i32) {
 	if key < 0 || key >= KEYS || action == glfw.REPEAT do return
 	set(&state.keys[key], action == glfw.PRESS)
+	if action == glfw.PRESS do pressed_with(mods)
+}
+
+@(private)
+pressed_with :: proc "contextless" (mods: i32) {
+	if mods & glfw.MOD_SHIFT != 0 do state.with.shift = true
+	if mods & glfw.MOD_CONTROL != 0 do state.with.ctrl = true
+	if mods & glfw.MOD_SUPER != 0 do state.with.super = true
 }
 
 pressed :: proc(k: Key) -> bool {return state.keys[k].pressed}
 released :: proc(k: Key) -> bool {return state.keys[k].released}
 down :: proc(k: Key) -> bool {return state.keys[k].down || state.keys[k].pressed}
-shift_down :: proc() -> bool {return down(.LEFT_SHIFT) || down(.RIGHT_SHIFT)}
-ctrl_down :: proc() -> bool {return down(.LEFT_CONTROL) || down(.RIGHT_CONTROL)}
+shift_down :: proc() -> bool {return down(.LEFT_SHIFT) || down(.RIGHT_SHIFT) || state.with.shift}
+ctrl_down :: proc() -> bool {return down(.LEFT_CONTROL) || down(.RIGHT_CONTROL) || state.with.ctrl}
 // ctrl, or cmd on a Mac
-cmd_down :: proc() -> bool {return ctrl_down() || down(.LEFT_SUPER) || down(.RIGHT_SUPER)}
+cmd_down :: proc() -> bool {return ctrl_down() || super_down()}
+super_down :: proc() -> bool {return down(.LEFT_SUPER) || down(.RIGHT_SUPER) || state.with.super}
 
 // Presses a key for the next frame, as if tapped.
 tap :: proc(k: Key) {append(&state.tapped, k)}

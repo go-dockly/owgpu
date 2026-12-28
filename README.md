@@ -45,6 +45,7 @@ dev/
 
 ```
 for p in gpu window draw glb imgui; do odin check $p -no-entry-point -vet -strict-style; done
+odin test window
 odin test draw
 odin test glb
 odin test imgui
