@@ -1,3 +1,5 @@
 *.bin
 /draw_test
 .DS_Store
+/imgui/deps/
+/imgui/lib/*.a

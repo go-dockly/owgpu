@@ -36,7 +36,7 @@ Key :: enum i32 {
 	EQUAL = glfw.KEY_EQUAL,
 	A = glfw.KEY_A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W, X, Y, Z,
 	LEFT_BRACKET = glfw.KEY_LEFT_BRACKET, RIGHT_BRACKET = glfw.KEY_RIGHT_BRACKET,
-	ESCAPE = glfw.KEY_ESCAPE, ENTER, TAB, BACKSPACE, INSERT, DELETE, RIGHT, LEFT, DOWN, UP,
+	ESCAPE = glfw.KEY_ESCAPE, ENTER, TAB, BACKSPACE, INSERT, DELETE, RIGHT, LEFT, DOWN, UP, PAGE_UP, PAGE_DOWN, HOME, END,
 	F1 = glfw.KEY_F1,
 	KP_SUBTRACT = glfw.KEY_KP_SUBTRACT, KP_ADD = glfw.KEY_KP_ADD, KP_ENTER = glfw.KEY_KP_ENTER,
 	LEFT_SHIFT = glfw.KEY_LEFT_SHIFT, LEFT_CONTROL, LEFT_ALT, LEFT_SUPER,
@@ -47,6 +47,14 @@ Button :: enum i32 {
 	LEFT   = glfw.MOUSE_BUTTON_LEFT,
 	RIGHT  = glfw.MOUSE_BUTTON_RIGHT,
 	MIDDLE = glfw.MOUSE_BUTTON_MIDDLE,
+}
+
+Cursor :: enum {
+	ARROW,
+	TEXT,
+	HAND,
+	SIDEWAYS, // to pull an edge by
+	UPDOWN,
 }
 
 Options :: struct {
@@ -70,6 +78,8 @@ state: struct {
 	mouse:     [2]f32,
 	moved:     [2]f32,
 	wheel:     [2]f32,
+	cursor:    Cursor,
+	cursors:   [Cursor]glfw.CursorHandle, // made when first shown
 	typed:     [dynamic]rune,
 	dropped:   [dynamic]string,
 	last:      time.Tick,
@@ -138,7 +148,7 @@ close :: proc() {
 	drop_own()
 	if state.device.instance != nil do gpu.destroy(&state.device)
 	if state.handle != nil do glfw.DestroyWindow(state.handle)
-	glfw.Terminate()
+	glfw.Terminate() // the cursors too
 	for p in state.dropped do delete(p)
 	delete(state.dropped)
 	delete(state.typed)
@@ -231,6 +241,18 @@ scale :: proc() -> f32 {return f32(state.device.config.width) / max(state.size.x
 // seconds since the last frame
 dt :: proc() -> f32 {return state.dt}
 fps :: proc() -> f32 {return state.fps}
+
+// How the mouse looks over the window, until it is set again.
+set_cursor :: proc(c: Cursor) {
+	if c == state.cursor do return
+	SHAPES := [Cursor]i32{
+		.ARROW = glfw.ARROW_CURSOR, .TEXT = glfw.IBEAM_CURSOR, .HAND = glfw.HAND_CURSOR,
+		.SIDEWAYS = glfw.HRESIZE_CURSOR, .UPDOWN = glfw.VRESIZE_CURSOR,
+	}
+	if state.cursors[c] == nil do state.cursors[c] = glfw.CreateStandardCursor(SHAPES[c])
+	glfw.SetCursor(state.handle, state.cursors[c])
+	state.cursor = c
+}
 
 set_clipboard :: proc(text: string) {
 	glfw.SetClipboardString(state.handle, strings.clone_to_cstring(text, context.temp_allocator))

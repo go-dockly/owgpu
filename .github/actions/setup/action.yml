@@ -1,7 +1,7 @@
 name: owgpu toolchain
 description: >
   Odin at the pinned commit (built with LLVM 18, cached), wgpu-native from its
-  release zips, stb, cgltf, GLFW, and Mesa's lavapipe with Xvfb for a GPU
+  release zips, stb, cgltf, Dear ImGui if asked for, GLFW, and Mesa's lavapipe with Xvfb for a GPU
   without one. As the README's Linux.
 
 inputs:
@@ -11,6 +11,9 @@ inputs:
   wgpu-version:
     description: "wgpu-native's release; any other panics with 'wgpu-native version mismatch'"
     default: v29.0.1.1
+  imgui:
+    description: "true: Dear ImGui's library too, for programs that import imgui/"
+    default: "false"
 
 runs:
   using: composite
@@ -49,6 +52,27 @@ runs:
           curl -fsSLO https://github.com/gfx-rs/wgpu-native/releases/download/${{ inputs.wgpu-version }}/$z.zip
           unzip -oq $z.zip -d $z && rm $z.zip
         done
+
+    # its key is what decides what comes out; the library goes beside the bindings
+    - name: Cache Dear ImGui
+      id: imgui-cache
+      if: inputs.imgui == 'true'
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/imgui
+        key: imgui-${{ runner.os }}-${{ hashFiles('**/imgui/build.sh') }}
+
+    - name: Dear ImGui
+      if: inputs.imgui == 'true'
+      shell: bash
+      run: |
+        lib="$GITHUB_ACTION_PATH/../../../imgui"
+        kept="${{ runner.temp }}/imgui"
+        if [ ! -d "$kept" ]; then
+          "$lib/build.sh"
+          mkdir -p "$kept" && cp "$lib"/lib/*.a "$kept"
+        fi
+        cp "$kept"/*.a "$lib/lib/"
 
     - name: Odin on PATH
       shell: bash
