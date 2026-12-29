@@ -12,6 +12,15 @@ package draw
 // Without solid_shadow nothing has a shadow and nothing else changes. What is
 // FLAT, a line, a sign (Shapes) or see-through casts none and takes none.
 //
+// Under a veiled sky shadows have no edge, and walls more light: Sky.
+//
+// A capture (splats) has its own light and shadows in it. A mesh of its shape
+// added as a .Stand_In is not drawn, but it shades the things, and once the
+// capture is drawn over them solid_shade lays their shadows onto it:
+//
+//   solid_draw(g, &s, pass, view_proj, keep = true), the capture, end the pass
+//   solid_shade(g, &s, enc, colour, depth)
+//
 // It needs what solid_add calls `world` to be the world: everything in one
 // frame is then in the same metres, and the light comes from one side.
 
@@ -24,29 +33,44 @@ import "../gpu"
 
 SHADOW_TEXELS :: 2048 // the map's width and height
 
+// What the sun shines through.
+Sky :: struct {
+	soft:     f32, // how far a shadow's edge is spread to either side, in the world's units; 0: sharp
+	veil:     f32, // 0: all of the sun's light comes from where it stands; 1: from the whole sky round it
+	exposure: f32, // all that is lit comes out times this, as a camera opens up when the sun is low; 0: 1
+}
+
+@(private)
+Hidden :: enum {Two_Sided, Opaque, Stand_In}
+
 Shadow :: struct {
-	texture:   wgpu.Texture,
+	texture:   wgpu.Texture, // two maps: of the things, and of the stand-ins
 	view:      wgpu.TextureView,
+	maps:      [2]wgpu.TextureView,
 	texels:    u32,
 	sampler:   wgpu.Sampler, // compares, and mixes four answers
 	bgl:       wgpu.BindGroupLayout,
 	group:     wgpu.BindGroup,
 	pl:        wgpu.PipelineLayout,
 	pipelines: [2]wgpu.RenderPipeline, // [1]: cuts out what its texture does
+	hidden:    [Hidden]wgpu.RenderPipeline, // depth only, as the camera sees it
+	stand_in:  wgpu.RenderPipeline,
 }
 
 // What the shaders know of a whole frame.
 @(private)
 Frame_Params :: struct {
 	sun:   Mat4,   // from the world onto the map, depth 0 nearest the sun
-	texel: [4]f32, // a texel's width in the map's u and v, and in the world; w: 1 if there is a map
+	texel: [4]f32, // a texel's width in the map's u and v, and in the world; w: how many of the maps there are
+	how:   [4]f32, // the sky's soft; 1: the stand-ins' own are marked; its exposure, its veil
+	mark:  [4]f32, // in this colour; how much nearer they count as
 }
 
 @(private)
 shadow_init :: proc(g: ^gpu.Device, s: ^Solid, attributes: []wgpu.VertexAttribute) -> (ok: bool) {
 	h := &s.shadow
 	entries := [2]wgpu.BindGroupLayoutEntry{
-		{binding = 0, visibility = {.Fragment}, texture = {sampleType = .Depth, viewDimension = ._2D}},
+		{binding = 0, visibility = {.Fragment}, texture = {sampleType = .Depth, viewDimension = ._2DArray}},
 		{binding = 1, visibility = {.Fragment}, sampler = {type = .Comparison}},
 	}
 	h.bgl = wgpu.DeviceCreateBindGroupLayout(g.device, &{label = "shadow", entryCount = len(entries), entries = &entries[0]})
@@ -85,9 +109,10 @@ shadow_size :: proc(g: ^gpu.Device, h: ^Shadow, texels: u32) {
 	h.texels = texels
 	h.texture = wgpu.DeviceCreateTexture(g.device, &{
 		label = "shadow", usage = {.RenderAttachment, .TextureBinding}, dimension = ._2D,
-		size = {texels, texels, 1}, format = DEPTH_FORMAT, mipLevelCount = 1, sampleCount = 1,
+		size = {texels, texels, 2}, format = DEPTH_FORMAT, mipLevelCount = 1, sampleCount = 1,
 	})
-	h.view = wgpu.TextureCreateView(h.texture, nil)
+	h.view = wgpu.TextureCreateView(h.texture, &{format = DEPTH_FORMAT, dimension = ._2DArray, mipLevelCount = 1, arrayLayerCount = 2})
+	for &m, i in h.maps do m = wgpu.TextureCreateView(h.texture, &{format = DEPTH_FORMAT, dimension = ._2D, mipLevelCount = 1, baseArrayLayer = u32(i), arrayLayerCount = 1})
 	e := [2]wgpu.BindGroupEntry{{binding = 0, textureView = h.view}, {binding = 1, sampler = h.sampler}}
 	h.group = wgpu.DeviceCreateBindGroup(g.device, &{label = "shadow", layout = h.bgl, entryCount = len(e), entries = &e[0]})
 }
@@ -96,6 +121,10 @@ shadow_size :: proc(g: ^gpu.Device, h: ^Shadow, texels: u32) {
 shadow_map_free :: proc(h: ^Shadow) {
 	if h.group != nil do wgpu.BindGroupRelease(h.group)
 	if h.view != nil do wgpu.TextureViewRelease(h.view)
+	for &m in h.maps {
+		if m != nil do wgpu.TextureViewRelease(m)
+		m = nil
+	}
 	if h.texture != nil {
 		wgpu.TextureDestroy(h.texture)
 		wgpu.TextureRelease(h.texture)
@@ -107,6 +136,8 @@ shadow_map_free :: proc(h: ^Shadow) {
 shadow_destroy :: proc(h: ^Shadow) {
 	shadow_map_free(h)
 	for p in h.pipelines do if p != nil do wgpu.RenderPipelineRelease(p)
+	for p in h.hidden do if p != nil do wgpu.RenderPipelineRelease(p)
+	if h.stand_in != nil do wgpu.RenderPipelineRelease(h.stand_in)
 	if h.pl != nil do wgpu.PipelineLayoutRelease(h.pl)
 	if h.sampler != nil do wgpu.SamplerRelease(h.sampler)
 	if h.bgl != nil do wgpu.BindGroupLayoutRelease(h.bgl)
@@ -116,31 +147,120 @@ shadow_destroy :: proc(h: ^Shadow) {
 // The shadow map of all that was added since the last solid_draw, for the next
 // one. After the last solid_add and shape, before the scene's pass begins, with
 // the view solid_draw will have.
-solid_shadow :: proc(g: ^gpu.Device, s: ^Solid, enc: wgpu.CommandEncoder, view_proj: Mat4, sun: Light, texels: u32 = SHADOW_TEXELS) {
+solid_shadow :: proc(g: ^gpu.Device, s: ^Solid, enc: wgpu.CommandEncoder, view_proj: Mat4, sun: Light, sky := Sky{}, texels: u32 = SHADOW_TEXELS) {
 	solid_ready(g, s, view_proj)
-	fit, ok := sun_over(s, view_proj, sun.dir, texels)
+	fit, ok := sun_over(s, view_proj, sun.dir, texels, sky.soft)
 	if !ok do return
 	shadow_size(g, &s.shadow, texels)
-	wgpu.QueueWriteBuffer(g.queue, s.frame, 0, &Frame_Params{sun = fit.sun, texel = {1 / f32(texels), 1 / f32(texels), fit.texel, 1}}, size_of(Frame_Params))
-
-	pass := wgpu.CommandEncoderBeginRenderPass(enc, &{
-		label = "shadow",
-		depthStencilAttachment = &wgpu.RenderPassDepthStencilAttachment{view = s.shadow.view, depthLoadOp = .Clear, depthStoreOp = .Store, depthClearValue = 1},
-	})
-	for cut in ([]bool{false, true}) {
-		wgpu.RenderPassEncoderSetPipeline(pass, s.shadow.pipelines[1 if cut else 0])
-		for item, i in s.items do if casts(item) && item.cut == cut {
-			lo, hi := box_seen(fit.sun, item.lo, item.hi)
-			if lo.x > 1 || lo.y > 1 || hi.x < -1 || hi.y < -1 || lo.z > 1 do continue
-			solid_draw_item(s, pass, item, i)
-		}
+	stand_ins := false
+	for item in s.items do stand_ins ||= item.kind == .Stand_In
+	s.how = {
+		sun = fit.sun, texel = {1 / f32(texels), 1 / f32(texels), fit.texel, 2 if stand_ins else 1},
+		how = {sky.soft, 0, sky.exposure, sky.veil},
 	}
+	wgpu.QueueWriteBuffer(g.queue, s.frame, 0, &s.how, size_of(Frame_Params))
+
+	for map_ in 0 ..< (2 if stand_ins else 1) {
+		pass := wgpu.CommandEncoderBeginRenderPass(enc, &{
+			label = "shadow",
+			depthStencilAttachment = &wgpu.RenderPassDepthStencilAttachment{view = s.shadow.maps[map_], depthLoadOp = .Clear, depthStoreOp = .Store, depthClearValue = 1},
+		})
+		for cut in ([]bool{false, true}) {
+			wgpu.RenderPassEncoderSetPipeline(pass, s.shadow.pipelines[1 if cut else 0])
+			for item, i in s.items do if casts(item) && item.cut == cut && (item.kind == .Stand_In) == (map_ == 1) {
+				lo, hi := box_seen(fit.sun, item.lo, item.hi)
+				if lo.x > 1 || lo.y > 1 || hi.x < -1 || hi.y < -1 || lo.z > 1 do continue
+				solid_draw_item(s, pass, item, i)
+			}
+		}
+		wgpu.RenderPassEncoderEnd(pass)
+		wgpu.RenderPassEncoderRelease(pass)
+	}
+}
+
+@(private)
+casts :: proc(item: Item) -> bool {return item.lit && (item.kind == .Opaque || item.kind == .Two_Sided || item.kind == .Stand_In)}
+
+// The things' shadows onto what the stand-ins stand for, which is in `colour` by
+// now, and forgets them all. A pass of its own over that; depth: any target of
+// its size and of DEPTH_FORMAT, whose depths are not needed any more. In the
+// same submit as solid_shadow and solid_draw (keep = true).
+//
+// mark: instead, the shadows the stand-ins throw on one another, times this
+// colour. Where they do not lie on the capture's own, the sun is not where it
+// was that day.
+//
+// sunk: how far a thing may be sunk into the capture, in the stand-ins' units:
+// what is seen there is the capture, with the shadow on it.
+solid_shade :: proc(g: ^gpu.Device, s: ^Solid, enc: wgpu.CommandEncoder, colour, depth: wgpu.TextureView, mark: Maybe([3]f32) = nil, sunk: f32 = 0) {
+	defer solid_forget(s)
+	any_of :: proc(s: ^Solid, stand_in: bool) -> bool {
+		for item in s.items do if casts(item) && (item.kind == .Stand_In) == stand_in do return true
+		return false
+	}
+	if !s.ready || s.how.texel.w != 2 || !any_of(s, true) do return
+	m, marked := mark.?
+	if !marked && !any_of(s, false) do return
+	// written before any pass of the submit runs, solid_draw's too: nothing that it
+	// draws goes by these
+	s.how.how.y, s.how.mark = 1 if marked else 0, {m.r, m.g, m.b, sunk}
+	wgpu.QueueWriteBuffer(g.queue, s.frame, 0, &s.how, size_of(Frame_Params))
+	pass := wgpu.CommandEncoderBeginRenderPass(enc, &{
+		label = "shade", colorAttachmentCount = 1,
+		colorAttachments = &wgpu.RenderPassColorAttachment{view = colour, depthSlice = wgpu.DEPTH_SLICE_UNDEFINED, loadOp = .Load, storeOp = .Store},
+		depthStencilAttachment = &wgpu.RenderPassDepthStencilAttachment{view = depth, depthLoadOp = .Clear, depthStoreOp = .Discard, depthClearValue = 1},
+	})
+	wgpu.RenderPassEncoderSetBindGroup(pass, 2, s.shadow.group)
+	// where a thing is in front of the capture, or the capture of itself, the
+	// shadow behind that is not seen
+	for p, which in s.shadow.hidden {
+		KIND := [Hidden]Solid_Kind{.Two_Sided = .Two_Sided, .Opaque = .Opaque, .Stand_In = .Stand_In}
+		wgpu.RenderPassEncoderSetPipeline(pass, p)
+		for item, i in s.items do if item.kind == KIND[which] do solid_draw_item(s, pass, item, i)
+	}
+	wgpu.RenderPassEncoderSetPipeline(pass, s.shadow.stand_in)
+	for item, i in s.items do if item.kind == .Stand_In do solid_draw_item(s, pass, item, i)
 	wgpu.RenderPassEncoderEnd(pass)
 	wgpu.RenderPassEncoderRelease(pass)
 }
 
+// The pipelines of that, with the solid ones' layout.
 @(private)
-casts :: proc(item: Item) -> bool {return item.lit && (item.kind == .Opaque || item.kind == .Two_Sided)}
+shade_init :: proc(g: ^gpu.Device, s: ^Solid, attributes: []wgpu.VertexAttribute) -> bool {
+	attributes := attributes
+	make :: proc(g: ^gpu.Device, s: ^Solid, attributes: []wgpu.VertexAttribute, place, entry: string, cull: wgpu.CullMode, shade: bool) -> wgpu.RenderPipeline {
+		times := wgpu.BlendState{ // what is there, times this
+			color = {operation = .Add, srcFactor = .Dst, dstFactor = .Zero},
+			alpha = {operation = .Add, srcFactor = .Zero, dstFactor = .One},
+		}
+		return wgpu.DeviceCreateRenderPipeline(g.device, &{
+			label = "shade", layout = s.pl,
+			vertex = {
+				module = s.module, entryPoint = place, bufferCount = 1,
+				buffers = &wgpu.VertexBufferLayout{stepMode = .Vertex, arrayStride = size_of(Solid_Vertex), attributeCount = uint(len(attributes)), attributes = raw_data(attributes)},
+			},
+			fragment = &{
+				module = s.module, entryPoint = entry, targetCount = 1,
+				targets = &wgpu.ColorTargetState{format = g.config.format, blend = &times if shade else nil, writeMask = wgpu.ColorWriteMaskFlags_All if shade else {}},
+			},
+			primitive = {topology = .TriangleList, frontFace = .CCW, cullMode = cull},
+			depthStencil = &{
+				format = DEPTH_FORMAT, depthWriteEnabled = .False if shade else .True, depthCompare = .LessEqual,
+				stencilFront = {compare = .Always}, stencilBack = {compare = .Always},
+			},
+			multisample = {count = 1, mask = 0xFFFFFFFF},
+		})
+	}
+	h := &s.shadow
+	h.hidden = {
+		.Two_Sided = make(g, s, attributes, "vs_main", "fs_hidden", .None, false),
+		.Opaque    = make(g, s, attributes, "vs_main", "fs_hidden", .Back, false),
+		.Stand_In  = make(g, s, attributes, "vs_stand_in", "fs_hidden", .Back, false),
+	}
+	h.stand_in = make(g, s, attributes, "vs_stand_in", "fs_stand_in", .Back, true)
+	for p in h.hidden do if p == nil do return false
+	return h.stand_in != nil
+}
 
 // Where the map lies.
 @(private)
@@ -151,13 +271,13 @@ Sun_Fit :: struct {
 
 // Over all of a frame that is lit and seen.
 @(private = "file")
-sun_over :: proc(s: ^Solid, view_proj: Mat4, dir: [3]f32, texels: u32) -> (fit: Sun_Fit, ok: bool) {
+sun_over :: proc(s: ^Solid, view_proj: Mat4, dir: [3]f32, texels: u32, soft: f32) -> (fit: Sun_Fit, ok: bool) {
 	lo, hi: [3]f32 = max(f32), min(f32)
 	for item in s.items do if item.lit && item.kind != .Lines && box_in_view(view_proj, item.lo, item.hi) {
 		lo, hi = linalg.min(lo, item.lo), linalg.max(hi, item.hi)
 	}
 	if lo.x > hi.x do return
-	fit = sun_fit(view_proj, dir, lo, hi, texels) or_return
+	fit = sun_fit(view_proj, dir, lo, hi, texels, soft) or_return
 	// back to the first thing that stands between the sun and what is seen
 	first := f32(0)
 	for item in s.items do if casts(item) {
@@ -174,9 +294,9 @@ sun_over :: proc(s: ^Solid, view_proj: Mat4, dir: [3]f32, texels: u32) -> (fit: 
 // A map of `texels` a side over the part of the box lo .. hi that the camera
 // sees, its depth 0 to 1 over that part. The camera may pan: the map keeps its
 // size and moves in whole texels, so an edge falls on the same ones and does
-// not shimmer. false: nothing of it is seen, or the sun has no direction.
+// not shimmer. room: as much more on every side. false: nothing of it is seen, or the sun has no direction.
 @(private)
-sun_fit :: proc(view_proj: Mat4, dir, lo, hi: [3]f32, texels: u32) -> (fit: Sun_Fit, ok: bool) {
+sun_fit :: proc(view_proj: Mat4, dir, lo, hi: [3]f32, texels: u32, room: f32 = 0) -> (fit: Sun_Fit, ok: bool) {
 	Vec :: [3]f64
 	d := linalg.normalize0(linalg.array_cast(dir, f64))
 	if d == 0 do return
@@ -201,7 +321,7 @@ sun_fit :: proc(view_proj: Mat4, dir, lo, hi: [3]f32, texels: u32) -> (fit: Sun_
 	for axis, k in ([2]Vec{r, u}) {
 		// in steps of a twelfth, so that a hair's breadth changes nothing; with
 		// room for whole texels and for looking at a place's neighbours
-		wide := (to[k] - from[k]) * f64(texels) / f64(max(texels, 16) - 8)
+		wide := (to[k] - from[k] + 2 * f64(room)) * f64(texels) / f64(max(texels, 16) - 8)
 		wide = math.pow(2, math.ceil(math.log2(max(wide, 1e-9)) * 8 - 1e-3) / 8)
 		texel := wide / f64(texels)
 		middle := math.round((from[k] + to[k]) / 2 / texel) * texel

@@ -30,55 +30,98 @@ struct Item {
 struct Frame { // shadow.odin
 	sun: mat4x4<f32>,
 	texel: vec4<f32>,
+	how: vec4<f32>,
+	mark: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> D: Item;
 @group(0) @binding(1) var<uniform> F: Frame;
 @group(1) @binding(0) var image: texture_2d<f32>;
 @group(1) @binding(1) var samp: sampler;
-@group(2) @binding(0) var shadows: texture_depth_2d;
+@group(2) @binding(0) var shadows: texture_depth_2d_array;
 @group(2) @binding(1) var nearer: sampler_comparison;
 
 struct V {
-	@builtin(position) pos: vec4<f32>,
+	@invariant @builtin(position) pos: vec4<f32>,
 	@location(0) normal: vec3<f32>,
 	@location(1) uv: vec2<f32>,
 	@location(2) colour: vec4<f32>,
 	@location(3) at: vec3<f32>, // in the world
 }
 
-@vertex
-fn vs_main(@location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>, @location(3) colour: vec4<f32>) -> V {
+fn placed(pos: vec3<f32>, normal: vec3<f32>, uv: vec2<f32>, colour: vec4<f32>) -> V {
 	return V(D.mvp * vec4<f32>(pos, 1.0), (D.turn * vec4<f32>(normal, 0.0)).xyz, uv, colour, (D.place * vec4<f32>(pos, 1.0)).xyz);
 }
 
+@vertex
+fn vs_main(@location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>, @location(3) colour: vec4<f32>) -> V {
+	return placed(pos, normal, uv, colour);
+}
+
 // The share of the sun that gets to a place whose surface looks along n, d of
-// it towards the sun: nine looks round it, so an edge is soft over some
-// texels. Asked from a little off the surface, as far as it falls away under
-// those nine: straight on hardly, aslant nearly three texels. Nearer, and it
-// would lie in its own shadow; farther, and shadows would come loose from what
-// casts them.
-fn sunlit(at: vec3<f32>, n: vec3<f32>, d: f32) -> f32 {
-	if (F.texel.w == 0.0) { return 1.0; }
-	let off = (0.3 + 2.8 * sqrt(max(1.0 - d * d, 0.0))) * F.texel.z;
-	let p = (F.sun * vec4<f32>(at + n * off, 1.0)).xyz;
-	let uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
-	if (any(abs(p.xy) > vec2<f32>(1.0)) || p.z > 1.0) { return 1.0; } // the map does not reach there
+// it towards the sun, past what is in one of the maps: nine looks round it, so
+// an edge is soft over some texels. Asked from a little off the surface, as far
+// as it falls away under those nine: straight on hardly, aslant nearly three
+// texels. Nearer, and it would lie in its own shadow; farther, and shadows
+// would come loose from what casts them.
+//
+// Softer, under a veiled sky: looks spread over a disc across the sun's way,
+// each slid along that way onto the surface, or a slope would shade itself.
+fn past(map: i32, at: vec3<f32>, n: vec3<f32>, d: f32) -> f32 {
+	let start = at + n * (0.3 + 2.8 * sqrt(max(1.0 - d * d, 0.0))) * F.texel.z;
 	var sum = 0.0;
+	if (F.how.x > 0.0) {
+		let turn = transpose(F.sun);
+		let right = normalize(turn[0].xyz);
+		let up = normalize(turn[1].xyz);
+		let way = normalize(turn[2].xyz);
+		for (var i = 0; i < 32; i++) {
+			let a = f32(i) * 2.3999632;
+			let off = (right * cos(a) + up * sin(a)) * sqrt((f32(i) + 0.5) / 32.0) * F.how.x;
+			sum += look(map, (F.sun * vec4<f32>(start + off + way * dot(n, off) / max(d, 0.15), 1.0)).xyz, vec2<f32>(0.0));
+		}
+		return sum / 32.0;
+	}
+	let p = (F.sun * vec4<f32>(start, 1.0)).xyz;
 	for (var y = -1.0; y <= 1.0; y += 1.0) {
 		for (var x = -1.0; x <= 1.0; x += 1.0) {
-			sum += textureSampleCompareLevel(shadows, nearer, uv + vec2<f32>(x, y) * F.texel.xy, p.z);
+			sum += look(map, p, vec2<f32>(x, y) * F.texel.xy);
 		}
 	}
 	return sum / 9.0;
 }
 
+fn look(map: i32, p: vec3<f32>, off: vec2<f32>) -> f32 {
+	if (any(abs(p.xy) > vec2<f32>(1.0)) || p.z > 1.0) { return 1.0; } // the map does not reach there
+	return textureSampleCompareLevel(shadows, nearer, vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5) + off, map, p.z);
+}
+
+// Past everything: things, and what stand-ins stand for, if there are any.
+fn sunlit(at: vec3<f32>, n: vec3<f32>, d: f32) -> f32 {
+	if (F.texel.w == 0.0) { return 1.0; }
+	let things = past(0, at, n, d);
+	if (F.texel.w == 1.0) { return things; }
+	return min(things, past(1, at, n, d));
+}
+
+// How much of the sun's light falls on a surface whose cosine towards it is c.
+// Of a veiled sky's more, for that is a whole half of all round: a wall has half
+// of it before it.
+fn falls(c: f32) -> f32 { return mix(max(c, 0.0), 0.5 + 0.5 * c, F.how.w); }
+
+// How much of a shadow counts there: of the sky's little where a surface turns
+// away from its middle, for the rest of it comes in from the side.
+fn counts(c: f32) -> f32 { return select(1.0, smoothstep(0.0, 0.25, c), F.how.w > 0.0); }
+
 fn shade(v: V, front: bool) -> vec4<f32> {
 	let albedo = textureSample(image, samp, v.uv) * D.tint * v.colour;
 	var n = v.normal / max(length(v.normal), 1e-20);
 	if (!front) { n = -n; }
-	var d = max(dot(n, -D.light.xyz), 0.0);
-	if (d > 0.0 && D.light.w < 1.0) { d *= sunlit(v.at, n, d); }
-	return vec4<f32>(albedo.rgb * (D.light.w + (1.0 - D.light.w) * d), albedo.a);
+	let c = dot(n, -D.light.xyz);
+	var d = falls(c);
+	if (c > 0.0 && D.light.w < 1.0) { d *= mix(1.0, sunlit(v.at, n, c), counts(c)); }
+	var light = D.light.w + (1.0 - D.light.w) * d;
+	if (D.light.w < 1.0 && F.how.z > 0.0) { light *= F.how.z; }
+	return vec4<f32>(albedo.rgb * light, albedo.a);
 }
 
 @fragment
@@ -91,6 +134,40 @@ fn fs_cut(v: V, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
 	let c = shade(v, front);
 	if (c.a < 0.5) { discard; }
 	return vec4<f32>(c.rgb, 1.0);
+}
+
+// A stand-in counts as a little nearer than it is (F.mark.w, along its normals):
+// wheels sink into a captured street, and what is seen there is the street.
+@vertex
+fn vs_stand_in(@location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>, @location(3) colour: vec4<f32>) -> V {
+	var v = placed(pos, normal, uv, colour);
+	let near = D.mvp * vec4<f32>(pos + normal * F.mark.w, 1.0);
+	v.pos.z = near.z / near.w * v.pos.w;
+	return v;
+}
+
+// Onto what a stand-in stands for: what is left of its light, once the things
+// stand in it. The sun was in that picture already, and so are the shadows of
+// what is in it: there nothing gets darker. Or those shadows as they should be,
+// in a colour, to hold against the picture's own.
+@fragment
+fn fs_stand_in(v: V) -> @location(0) vec4<f32> {
+	let n = v.normal / max(length(v.normal), 1e-20);
+	let c = dot(n, -D.light.xyz);
+	var own = 0.0;
+	if (c > 0.0) { own = past(1, v.at, n, c); }
+	if (F.how.y > 0.0) { return vec4<f32>(mix(F.mark.rgb, vec3<f32>(1.0), own), 1.0); }
+	if (own == 0.0) { return vec4<f32>(1.0); }
+	let sun = (1.0 - D.light.w) * falls(c);
+	let both = min(own, past(0, v.at, n, c));
+	return vec4<f32>(vec3<f32>((D.light.w + sun * mix(1.0, both, counts(c))) / (D.light.w + sun * mix(1.0, own, counts(c)))), 1.0);
+}
+
+// in the way of that, and not drawn
+@fragment
+fn fs_hidden(v: V) -> @location(0) vec4<f32> {
+	if (textureSample(image, samp, v.uv).a * D.tint.a * v.colour.a < 0.5) { discard; }
+	return vec4<f32>(0.0);
 }
 
 // as the sun sees it, for the shadow map: only depth
@@ -124,6 +201,7 @@ Solid_Kind :: enum {
 	Two_Sided,
 	Blend,     // see-through, nor are its: tests its depth, writes none
 	Lines,
+	Stand_In,  // not drawn: the shape of what is there already, a capture with its own light in it. It shades the things, and solid_shade lays their shadows on it
 }
 
 Solid_Mesh :: struct {
@@ -189,10 +267,11 @@ Solid :: struct {
 	pipelines:    [Solid_Kind]wgpu.RenderPipeline,
 	sampler:      wgpu.Sampler,
 	white:        Solid_Texture,
-	uniforms:     wgpu.Buffer,
+	uniforms:     wgpu.Buffer, // of the items
 	room:         int, // items the uniforms hold
 	group:        wgpu.BindGroup,
 	frame:        wgpu.Buffer, // Frame_Params
+	how:          Frame_Params, // what is in it, of a frame with shadows
 	shadow:       Shadow,
 	ready:        bool, // the items are on the GPU, shapes among them
 	shape_vb:     wgpu.Buffer,
@@ -227,11 +306,15 @@ solid_init :: proc(g: ^gpu.Device) -> (s: Solid, ok: bool) {
 	}
 	layouts := [3]wgpu.BindGroupLayout{s.bgl[0], s.bgl[1], s.shadow.bgl}
 	s.pl = wgpu.DeviceCreatePipelineLayout(g.device, &{label = "solid", bindGroupLayoutCount = len(layouts), bindGroupLayouts = &layouts[0]})
+	if !shade_init(g, &s, attributes[:]) {
+		fmt.eprintln("solid: no pipeline for stand-ins (the error is printed above)")
+		return s, false
+	}
 	over := wgpu.BlendState{
 		color = {operation = .Add, srcFactor = .SrcAlpha, dstFactor = .OneMinusSrcAlpha},
 		alpha = {operation = .Add, srcFactor = .One, dstFactor = .OneMinusSrcAlpha},
 	}
-	for &p, kind in s.pipelines {
+	for &p, kind in s.pipelines do if kind != .Stand_In { // shadow.odin has that
 		see_through := kind == .Blend || kind == .Lines
 		p = wgpu.DeviceCreateRenderPipeline(g.device, &{
 			label = "solid", layout = s.pl,
@@ -482,7 +565,8 @@ solid_ready :: proc(g: ^gpu.Device, s: ^Solid, view_proj: Mat4) {
 		s.group = wgpu.DeviceCreateBindGroup(g.device, &{label = "solid", layout = s.bgl[0], entryCount = len(e), entries = &e[0]})
 	}
 	wgpu.QueueWriteBuffer(g.queue, s.uniforms, 0, raw_data(s.params), uint(len(s.params) * SOLID_STRIDE))
-	wgpu.QueueWriteBuffer(g.queue, s.frame, 0, &Frame_Params{}, size_of(Frame_Params)) // no shadows, unless solid_shadow says so next
+	s.how = {}
+	wgpu.QueueWriteBuffer(g.queue, s.frame, 0, &s.how, size_of(Frame_Params)) // no shadows, unless solid_shadow says so next
 }
 
 // Item i, with the pipeline that is set.
@@ -500,18 +584,10 @@ solid_draw_item :: proc(s: ^Solid, pass: wgpu.RenderPassEncoder, item: Item, i: 
 }
 
 // Everything added since the last time, into a pass whose depth target is of
-// DEPTH_FORMAT, and forgets it.
-solid_draw :: proc(g: ^gpu.Device, s: ^Solid, pass: wgpu.RenderPassEncoder, view_proj: Mat4) {
+// DEPTH_FORMAT, and forgets it. keep: not yet, a solid_shade comes after.
+solid_draw :: proc(g: ^gpu.Device, s: ^Solid, pass: wgpu.RenderPassEncoder, view_proj: Mat4, keep := false) {
 	solid_ready(g, s, view_proj)
-	defer {
-		clear(&s.opaque)
-		clear(&s.signs)
-		clear(&s.blend)
-		clear(&s.lines)
-		clear(&s.items)
-		clear(&s.params)
-		s.sign, s.ready = false, false
-	}
+	defer if !keep do solid_forget(s)
 	for kind in ([]Solid_Kind{.Opaque, .Two_Sided, .Lines, .Blend}) {
 		set := false
 		for item, i in s.items do if item.kind == kind {
@@ -523,6 +599,17 @@ solid_draw :: proc(g: ^gpu.Device, s: ^Solid, pass: wgpu.RenderPassEncoder, view
 			solid_draw_item(s, pass, item, i)
 		}
 	}
+}
+
+@(private)
+solid_forget :: proc(s: ^Solid) {
+	clear(&s.opaque)
+	clear(&s.signs)
+	clear(&s.blend)
+	clear(&s.lines)
+	clear(&s.items)
+	clear(&s.params)
+	s.sign, s.ready = false, false
 }
 
 // ---------------------------------------------------------------------------
