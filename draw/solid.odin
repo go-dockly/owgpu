@@ -32,6 +32,7 @@ struct Frame { // shadow.odin
 	texel: vec4<f32>,
 	how: vec4<f32>,
 	mark: vec4<f32>,
+	things: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> D: Item;
 @group(0) @binding(1) var<uniform> F: Frame;
@@ -66,6 +67,7 @@ fn vs_main(@location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @locatio
 //
 // Softer, under a veiled sky: looks spread over a disc across the sun's way,
 // each slid along that way onto the surface, or a slope would shade itself.
+const SOFT = 64; // fewer, and a shadow seen close is so many faint ones
 fn past(map: i32, at: vec3<f32>, n: vec3<f32>, d: f32) -> f32 {
 	let start = at + n * (0.3 + 2.8 * sqrt(max(1.0 - d * d, 0.0))) * F.texel.z;
 	var sum = 0.0;
@@ -74,12 +76,12 @@ fn past(map: i32, at: vec3<f32>, n: vec3<f32>, d: f32) -> f32 {
 		let right = normalize(turn[0].xyz);
 		let up = normalize(turn[1].xyz);
 		let way = normalize(turn[2].xyz);
-		for (var i = 0; i < 32; i++) {
+		for (var i = 0; i < SOFT; i++) {
 			let a = f32(i) * 2.3999632;
-			let off = (right * cos(a) + up * sin(a)) * sqrt((f32(i) + 0.5) / 32.0) * F.how.x;
+			let off = (right * cos(a) + up * sin(a)) * sqrt((f32(i) + 0.5) / f32(SOFT)) * F.how.x;
 			sum += look(map, (F.sun * vec4<f32>(start + off + way * dot(n, off) / max(d, 0.15), 1.0)).xyz, vec2<f32>(0.0));
 		}
-		return sum / 32.0;
+		return sum / f32(SOFT);
 	}
 	let p = (F.sun * vec4<f32>(start, 1.0)).xyz;
 	for (var y = -1.0; y <= 1.0; y += 1.0) {
@@ -154,8 +156,14 @@ fn vs_stand_in(@location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @loc
 fn fs_stand_in(v: V) -> @location(0) vec4<f32> {
 	let n = v.normal / max(length(v.normal), 1e-20);
 	let c = dot(n, -D.light.xyz);
+	if (F.how.y == 0.0) { // most of a capture is nowhere near
+		let p = (F.sun * vec4<f32>(v.at, 1.0)).xy;
+		if (any(p < F.things.xy) || any(p > F.things.zw)) { return vec4<f32>(1.0); }
+	}
 	var own = 0.0;
-	if (c > 0.0) { own = past(1, v.at, n, c); }
+	// off its own surface as far as that may be uneven, which is as far as things
+	// may be sunk into it
+	if (c > 0.0) { own = past(1, v.at + n * F.mark.w, n, c); }
 	if (F.how.y > 0.0) { return vec4<f32>(mix(F.mark.rgb, vec3<f32>(1.0), own), 1.0); }
 	if (own == 0.0) { return vec4<f32>(1.0); }
 	let sun = (1.0 - D.light.w) * falls(c);

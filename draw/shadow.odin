@@ -64,6 +64,7 @@ Frame_Params :: struct {
 	texel: [4]f32, // a texel's width in the map's u and v, and in the world; w: how many of the maps there are
 	how:   [4]f32, // the sky's soft; 1: the stand-ins' own are marked; its exposure, its veil
 	mark:  [4]f32, // in this colour; how much nearer they count as
+	things: [4]f32, // the part of the map their shadows can reach: from x and y to x and y
 }
 
 @(private)
@@ -158,6 +159,14 @@ solid_shadow :: proc(g: ^gpu.Device, s: ^Solid, enc: wgpu.CommandEncoder, view_p
 		sun = fit.sun, texel = {1 / f32(texels), 1 / f32(texels), fit.texel, 2 if stand_ins else 1},
 		how = {sky.soft, 0, sky.exposure, sky.veil},
 	}
+	from, to: [2]f32 = max(f32), min(f32)
+	for item in s.items do if casts(item) && item.kind != .Stand_In {
+		lo, hi := box_seen(fit.sun, item.lo, item.hi)
+		from, to = linalg.min(from, lo.xy), linalg.max(to, hi.xy)
+	}
+	// a shadow's soft edge, and some texels for a sharp one's and for uneven ground
+	edge := [2]f32{linalg.length([3]f32{fit.sun[0, 0], fit.sun[0, 1], fit.sun[0, 2]}), linalg.length([3]f32{fit.sun[1, 0], fit.sun[1, 1], fit.sun[1, 2]})} * (sky.soft + 4 * fit.texel)
+	s.how.things.xy, s.how.things.zw = from - edge, to + edge
 	wgpu.QueueWriteBuffer(g.queue, s.frame, 0, &s.how, size_of(Frame_Params))
 
 	for map_ in 0 ..< (2 if stand_ins else 1) {
