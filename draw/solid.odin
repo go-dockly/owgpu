@@ -9,7 +9,7 @@ package draw
 // there for a frame is built as shapes (shape_box and the rest). solid_draw
 // draws what was added since the last one: opaque meshes, shapes, lines, then
 // what is see-through. One solid_draw a submit, as its buffers are written
-// once.
+// once. shadow.odin lets them throw shadows.
 
 import "core:fmt"
 import "core:math"
@@ -25,28 +25,59 @@ struct Item {
 	turn: mat4x4<f32>, // normals: the inverse transpose of the mesh's place
 	tint: vec4<f32>,
 	light: vec4<f32>,  // where the sun shines to, and in w the share of light that is everywhere; 1: flat
+	place: mat4x4<f32>, // the mesh's in the world
+}
+struct Frame { // shadow.odin
+	sun: mat4x4<f32>,
+	texel: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> D: Item;
+@group(0) @binding(1) var<uniform> F: Frame;
 @group(1) @binding(0) var image: texture_2d<f32>;
 @group(1) @binding(1) var samp: sampler;
+@group(2) @binding(0) var shadows: texture_depth_2d;
+@group(2) @binding(1) var nearer: sampler_comparison;
 
 struct V {
 	@builtin(position) pos: vec4<f32>,
 	@location(0) normal: vec3<f32>,
 	@location(1) uv: vec2<f32>,
 	@location(2) colour: vec4<f32>,
+	@location(3) at: vec3<f32>, // in the world
 }
 
 @vertex
 fn vs_main(@location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>, @location(3) colour: vec4<f32>) -> V {
-	return V(D.mvp * vec4<f32>(pos, 1.0), (D.turn * vec4<f32>(normal, 0.0)).xyz, uv, colour);
+	return V(D.mvp * vec4<f32>(pos, 1.0), (D.turn * vec4<f32>(normal, 0.0)).xyz, uv, colour, (D.place * vec4<f32>(pos, 1.0)).xyz);
+}
+
+// The share of the sun that gets to a place whose surface looks along n, d of
+// it towards the sun: nine looks round it, so an edge is soft over some
+// texels. Asked from a little off the surface, as far as it falls away under
+// those nine: straight on hardly, aslant nearly three texels. Nearer, and it
+// would lie in its own shadow; farther, and shadows would come loose from what
+// casts them.
+fn sunlit(at: vec3<f32>, n: vec3<f32>, d: f32) -> f32 {
+	if (F.texel.w == 0.0) { return 1.0; }
+	let off = (0.3 + 2.8 * sqrt(max(1.0 - d * d, 0.0))) * F.texel.z;
+	let p = (F.sun * vec4<f32>(at + n * off, 1.0)).xyz;
+	let uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+	if (any(abs(p.xy) > vec2<f32>(1.0)) || p.z > 1.0) { return 1.0; } // the map does not reach there
+	var sum = 0.0;
+	for (var y = -1.0; y <= 1.0; y += 1.0) {
+		for (var x = -1.0; x <= 1.0; x += 1.0) {
+			sum += textureSampleCompareLevel(shadows, nearer, uv + vec2<f32>(x, y) * F.texel.xy, p.z);
+		}
+	}
+	return sum / 9.0;
 }
 
 fn shade(v: V, front: bool) -> vec4<f32> {
 	let albedo = textureSample(image, samp, v.uv) * D.tint * v.colour;
 	var n = v.normal / max(length(v.normal), 1e-20);
 	if (!front) { n = -n; }
-	let d = max(dot(n, -D.light.xyz), 0.0);
+	var d = max(dot(n, -D.light.xyz), 0.0);
+	if (d > 0.0 && D.light.w < 1.0) { d *= sunlit(v.at, n, d); }
 	return vec4<f32>(albedo.rgb * (D.light.w + (1.0 - D.light.w) * d), albedo.a);
 }
 
@@ -60,6 +91,23 @@ fn fs_cut(v: V, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
 	let c = shade(v, front);
 	if (c.a < 0.5) { discard; }
 	return vec4<f32>(c.rgb, 1.0);
+}
+
+// as the sun sees it, for the shadow map: only depth
+struct S {
+	@builtin(position) pos: vec4<f32>,
+	@location(0) uv: vec2<f32>,
+	@location(1) alpha: f32,
+}
+
+@vertex
+fn vs_sun(@location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>, @location(3) colour: vec4<f32>) -> S {
+	return S(F.sun * D.place * vec4<f32>(pos, 1.0), uv, colour.a * D.tint.a);
+}
+
+@fragment
+fn fs_sun(v: S) {
+	if (textureSample(image, samp, v.uv).a * v.alpha < 0.5) { discard; }
 }
 `
 
@@ -82,12 +130,14 @@ Solid_Mesh :: struct {
 	vertices: wgpu.Buffer,
 	indices:  wgpu.Buffer, // nil: every three vertices a triangle
 	count:    u32,         // of indices, or vertices
+	lo, hi:   [3]f32,      // the box round it
 }
 
 Solid_Texture :: struct {
 	texture: wgpu.Texture,
 	view:    wgpu.TextureView,
 	group:   wgpu.BindGroup,
+	cut:     bool, // part of it is not there (fs_cut)
 }
 
 // The sun: where it shines to (any length), and the share of light that comes
@@ -99,12 +149,15 @@ Light :: struct {
 
 FLAT :: Light{{0, -1, 0}, 1} // no shading: the colours as they are
 
-@(private = "file")
+@(private)
 Item :: struct {
 	kind:    Solid_Kind,
 	mesh:    Solid_Mesh,
 	texture: wgpu.BindGroup,
-	first:   u32, // vertex; for the shapes, which share a buffer
+	first:   u32,    // vertex; for the shapes, which share a buffer
+	cut:     bool,   // its texture has holes
+	lit:     bool,   // not FLAT
+	lo, hi:  [3]f32, // the box round it, in the world
 }
 
 @(private = "file")
@@ -113,6 +166,7 @@ Item_Params :: struct {
 	turn:  matrix[4, 4]f32,
 	tint:  [4]f32,
 	light: [4]f32,
+	place: matrix[4, 4]f32,
 }
 
 SOLID_STRIDE :: 256 // WebGPU's largest minUniformBufferOffsetAlignment
@@ -122,12 +176,15 @@ Shapes :: struct {
 	opaque: [dynamic]Solid_Vertex, // triangles
 	blend:  [dynamic]Solid_Vertex, // triangles
 	lines:  [dynamic]Solid_Vertex, // pairs
+	signs:  [dynamic]Solid_Vertex, // triangles
+	sign:   bool, // while set, what is opaque goes to the signs: marks, sparks and the like, which are not there, so no light falls on them and they cast no shadow
 }
 
 Solid :: struct {
 	using shapes: Shapes, // this frame's
+	light:        Light,  // on its opaque shapes; FLAT unless set
 	module:       wgpu.ShaderModule,
-	bgl:          [2]wgpu.BindGroupLayout,
+	bgl:          [2]wgpu.BindGroupLayout, // the item and the frame; its texture
 	pl:           wgpu.PipelineLayout,
 	pipelines:    [Solid_Kind]wgpu.RenderPipeline,
 	sampler:      wgpu.Sampler,
@@ -135,6 +192,9 @@ Solid :: struct {
 	uniforms:     wgpu.Buffer,
 	room:         int, // items the uniforms hold
 	group:        wgpu.BindGroup,
+	frame:        wgpu.Buffer, // Frame_Params
+	shadow:       Shadow,
+	ready:        bool, // the items are on the GPU, shapes among them
 	shape_vb:     wgpu.Buffer,
 	shape_bytes:  u64,
 	items:        [dynamic]Item,
@@ -143,21 +203,30 @@ Solid :: struct {
 
 solid_init :: proc(g: ^gpu.Device) -> (s: Solid, ok: bool) {
 	s.module = wgpu.DeviceCreateShaderModule(g.device, &{label = "solid.wgsl", nextInChain = &wgpu.ShaderSourceWGSL{sType = .ShaderSourceWGSL, code = SOLID_WGSL}})
-	s.bgl[0] = wgpu.DeviceCreateBindGroupLayout(g.device, &{label = "solid", entryCount = 1, entries = &wgpu.BindGroupLayoutEntry{
-		binding = 0, visibility = {.Vertex, .Fragment}, buffer = {type = .Uniform, hasDynamicOffset = true, minBindingSize = size_of(Item_Params)},
-	}})
+	params := [2]wgpu.BindGroupLayoutEntry{
+		{binding = 0, visibility = {.Vertex, .Fragment}, buffer = {type = .Uniform, hasDynamicOffset = true, minBindingSize = size_of(Item_Params)}},
+		{binding = 1, visibility = {.Vertex, .Fragment}, buffer = {type = .Uniform, minBindingSize = size_of(Frame_Params)}},
+	}
+	s.bgl[0] = wgpu.DeviceCreateBindGroupLayout(g.device, &{label = "solid", entryCount = len(params), entries = &params[0]})
 	texture := [2]wgpu.BindGroupLayoutEntry{
 		{binding = 0, visibility = {.Fragment}, texture = {sampleType = .Float, viewDimension = ._2D}},
 		{binding = 1, visibility = {.Fragment}, sampler = {type = .Filtering}},
 	}
 	s.bgl[1] = wgpu.DeviceCreateBindGroupLayout(g.device, &{label = "solid texture", entryCount = len(texture), entries = &texture[0]})
-	s.pl = wgpu.DeviceCreatePipelineLayout(g.device, &{label = "solid", bindGroupLayoutCount = len(s.bgl), bindGroupLayouts = &s.bgl[0]})
+	s.light = FLAT
+	s.frame = wgpu.DeviceCreateBuffer(g.device, &{label = "solid frame", usage = {.Uniform, .CopyDst}, size = size_of(Frame_Params)})
 	attributes := [?]wgpu.VertexAttribute{
 		{format = .Float32x3, offset = u64(offset_of(Solid_Vertex, pos)), shaderLocation = 0},
 		{format = .Float32x3, offset = u64(offset_of(Solid_Vertex, normal)), shaderLocation = 1},
 		{format = .Float32x2, offset = u64(offset_of(Solid_Vertex, uv)), shaderLocation = 2},
 		{format = .Unorm8x4, offset = u64(offset_of(Solid_Vertex, colour)), shaderLocation = 3},
 	}
+	if !shadow_init(g, &s, attributes[:]) {
+		fmt.eprintln("solid: no pipeline for shadows (the error is printed above)")
+		return s, false
+	}
+	layouts := [3]wgpu.BindGroupLayout{s.bgl[0], s.bgl[1], s.shadow.bgl}
+	s.pl = wgpu.DeviceCreatePipelineLayout(g.device, &{label = "solid", bindGroupLayoutCount = len(layouts), bindGroupLayouts = &layouts[0]})
 	over := wgpu.BlendState{
 		color = {operation = .Add, srcFactor = .SrcAlpha, dstFactor = .OneMinusSrcAlpha},
 		alpha = {operation = .Add, srcFactor = .One, dstFactor = .OneMinusSrcAlpha},
@@ -198,14 +267,14 @@ solid_init :: proc(g: ^gpu.Device) -> (s: Solid, ok: bool) {
 }
 
 solid_destroy :: proc(s: ^Solid) {
-	delete(s.opaque)
-	delete(s.blend)
-	delete(s.lines)
+	shapes_destroy(&s.shapes)
 	delete(s.items)
 	delete(s.params)
 	solid_texture_free(&s.white)
 	gpu.release_buffer(s.shape_vb)
 	gpu.release_buffer(s.uniforms)
+	gpu.release_buffer(s.frame)
+	shadow_destroy(&s.shadow)
 	if s.group != nil do wgpu.BindGroupRelease(s.group)
 	if s.sampler != nil do wgpu.SamplerRelease(s.sampler)
 	for p in s.pipelines do if p != nil do wgpu.RenderPipelineRelease(p)
@@ -225,10 +294,18 @@ solid_mesh :: proc(g: ^gpu.Device, vertices: []Solid_Vertex, indices: []u32 = ni
 	}
 	m.vertices = upload(g, {.Vertex, .CopyDst}, raw_data(vertices), len(vertices) * size_of(Solid_Vertex))
 	m.count = u32(len(vertices))
+	m.lo, m.hi = box_round(vertices)
 	if len(indices) > 0 {
 		m.indices = upload(g, {.Index, .CopyDst}, raw_data(indices), len(indices) * 4)
 		m.count = u32(len(indices))
 	}
+	return
+}
+
+@(private = "file")
+box_round :: proc(vertices: []Solid_Vertex) -> (lo, hi: [3]f32) {
+	lo, hi = max(f32), min(f32)
+	for v in vertices do lo, hi = linalg.min(lo, v.pos), linalg.max(hi, v.pos)
 	return
 }
 
@@ -306,6 +383,10 @@ solid_mips_free :: proc(mips: []Mip) {
 // w x h texels, straight alpha.
 solid_texture :: proc(g: ^gpu.Device, s: ^Solid, w, h: u32, texels: [][4]u8) -> (t: Solid_Texture) {
 	assert(len(texels) >= int(w * h))
+	for c in texels[:w * h] do if c.a < 128 {
+		t.cut = true
+		break
+	}
 	mips := solid_mips(w, h, texels)
 	defer solid_mips_free(mips)
 	t.texture = wgpu.DeviceCreateTexture(g.device, &{
@@ -337,17 +418,25 @@ solid_texture_free :: proc(t: ^Solid_Texture) {
 // nil: none.
 solid_add :: proc(s: ^Solid, m: Solid_Mesh, view_proj, world: Mat4, kind := Solid_Kind.Opaque, light := FLAT, tint := [4]f32{1, 1, 1, 1}, texture: ^Solid_Texture = nil) {
 	if m.count == 0 do return
-	add_item(s, {kind = kind, mesh = m, texture = texture.group if texture != nil && texture.group != nil else s.white.group}, view_proj, world, light, tint)
+	textured := texture != nil && texture.group != nil
+	add_item(s, {
+		kind = kind, mesh = m, texture = texture.group if textured else s.white.group,
+		cut = textured && texture.cut || tint.a < 1,
+	}, view_proj, world, light, tint)
 }
 
 @(private = "file")
 add_item :: proc(s: ^Solid, item: Item, view_proj, world: Mat4, light: Light, tint: [4]f32) {
+	item := item
+	item.lit = light.ambient < 1
+	item.lo, item.hi = box_seen(world, item.mesh.lo, item.mesh.hi)
 	d := linalg.normalize0(light.dir)
 	params := Item_Params{
 		mvp   = view_proj * world,
 		turn  = linalg.transpose(linalg.inverse(world)),
 		tint  = tint,
 		light = {d.x, d.y, d.z, light.ambient},
+		place = world,
 	}
 	slot: [SOLID_STRIDE]u8
 	(^Item_Params)(&slot)^ = params
@@ -355,18 +444,13 @@ add_item :: proc(s: ^Solid, item: Item, view_proj, world: Mat4, light: Light, ti
 	append(&s.params, slot)
 }
 
-// Everything added since the last time, into a pass whose depth target is of
-// DEPTH_FORMAT, and forgets it.
-solid_draw :: proc(g: ^gpu.Device, s: ^Solid, pass: wgpu.RenderPassEncoder, view_proj: Mat4) {
-	defer {
-		clear(&s.opaque)
-		clear(&s.blend)
-		clear(&s.lines)
-		clear(&s.items)
-		clear(&s.params)
-	}
+// The shapes made items of, and all items onto the GPU, once a frame.
+@(private)
+solid_ready :: proc(g: ^gpu.Device, s: ^Solid, view_proj: Mat4) {
+	if s.ready do return
+	s.ready = true
 	// the shapes: one buffer, a part a kind
-	total := len(s.opaque) + len(s.blend) + len(s.lines)
+	total := len(s.opaque) + len(s.signs) + len(s.blend) + len(s.lines)
 	if total > 0 {
 		bytes := u64(total * size_of(Solid_Vertex))
 		if bytes > s.shape_bytes {
@@ -375,13 +459,15 @@ solid_draw :: proc(g: ^gpu.Device, s: ^Solid, pass: wgpu.RenderPassEncoder, view
 			s.shape_vb = wgpu.DeviceCreateBuffer(g.device, &{label = "solid shapes", usage = {.Vertex, .CopyDst}, size = s.shape_bytes})
 		}
 		first := 0
-		part :: proc(g: ^gpu.Device, s: ^Solid, kind: Solid_Kind, v: []Solid_Vertex, first: ^int, view_proj: Mat4) {
+		part :: proc(g: ^gpu.Device, s: ^Solid, kind: Solid_Kind, v: []Solid_Vertex, first: ^int, view_proj: Mat4, light := FLAT) {
 			if len(v) == 0 do return
 			wgpu.QueueWriteBuffer(g.queue, s.shape_vb, u64(first^ * size_of(Solid_Vertex)), raw_data(v), uint(len(v) * size_of(Solid_Vertex)))
-			add_item(s, {kind = kind, mesh = {vertices = s.shape_vb, count = u32(len(v))}, texture = s.white.group, first = u32(first^)}, view_proj, 1, FLAT, 1)
+			lo, hi := box_round(v)
+			add_item(s, {kind = kind, mesh = {vertices = s.shape_vb, count = u32(len(v)), lo = lo, hi = hi}, texture = s.white.group, first = u32(first^)}, view_proj, 1, light, 1)
 			first^ += len(v)
 		}
-		part(g, s, .Two_Sided, s.opaque[:], &first, view_proj)
+		part(g, s, .Two_Sided, s.opaque[:], &first, view_proj, s.light)
+		part(g, s, .Two_Sided, s.signs[:], &first, view_proj)
 		part(g, s, .Lines, s.lines[:], &first, view_proj)
 		part(g, s, .Blend, s.blend[:], &first, view_proj)
 	}
@@ -392,25 +478,49 @@ solid_draw :: proc(g: ^gpu.Device, s: ^Solid, pass: wgpu.RenderPassEncoder, view
 		if s.group != nil do wgpu.BindGroupRelease(s.group)
 		s.room = max(len(s.items) * 3 / 2, 64)
 		s.uniforms = wgpu.DeviceCreateBuffer(g.device, &{label = "solid uniforms", usage = {.Uniform, .CopyDst}, size = u64(s.room) * SOLID_STRIDE})
-		s.group = wgpu.DeviceCreateBindGroup(g.device, &{label = "solid", layout = s.bgl[0], entryCount = 1, entries = &wgpu.BindGroupEntry{binding = 0, buffer = s.uniforms, size = size_of(Item_Params)}})
+		e := [2]wgpu.BindGroupEntry{{binding = 0, buffer = s.uniforms, size = size_of(Item_Params)}, {binding = 1, buffer = s.frame, size = size_of(Frame_Params)}}
+		s.group = wgpu.DeviceCreateBindGroup(g.device, &{label = "solid", layout = s.bgl[0], entryCount = len(e), entries = &e[0]})
 	}
 	wgpu.QueueWriteBuffer(g.queue, s.uniforms, 0, raw_data(s.params), uint(len(s.params) * SOLID_STRIDE))
+	wgpu.QueueWriteBuffer(g.queue, s.frame, 0, &Frame_Params{}, size_of(Frame_Params)) // no shadows, unless solid_shadow says so next
+}
 
+// Item i, with the pipeline that is set.
+@(private)
+solid_draw_item :: proc(s: ^Solid, pass: wgpu.RenderPassEncoder, item: Item, i: int) {
+	wgpu.RenderPassEncoderSetBindGroup(pass, 0, s.group, {u32(i) * SOLID_STRIDE})
+	wgpu.RenderPassEncoderSetBindGroup(pass, 1, item.texture)
+	wgpu.RenderPassEncoderSetVertexBuffer(pass, 0, item.mesh.vertices, 0, wgpu.WHOLE_SIZE)
+	if item.mesh.indices != nil {
+		wgpu.RenderPassEncoderSetIndexBuffer(pass, item.mesh.indices, .Uint32, 0, wgpu.WHOLE_SIZE)
+		wgpu.RenderPassEncoderDrawIndexed(pass, item.mesh.count, 1, 0, 0, 0)
+	} else {
+		wgpu.RenderPassEncoderDraw(pass, item.mesh.count, 1, item.first, 0)
+	}
+}
+
+// Everything added since the last time, into a pass whose depth target is of
+// DEPTH_FORMAT, and forgets it.
+solid_draw :: proc(g: ^gpu.Device, s: ^Solid, pass: wgpu.RenderPassEncoder, view_proj: Mat4) {
+	solid_ready(g, s, view_proj)
+	defer {
+		clear(&s.opaque)
+		clear(&s.signs)
+		clear(&s.blend)
+		clear(&s.lines)
+		clear(&s.items)
+		clear(&s.params)
+		s.sign, s.ready = false, false
+	}
 	for kind in ([]Solid_Kind{.Opaque, .Two_Sided, .Lines, .Blend}) {
 		set := false
-		for item, i in s.items {
-			if item.kind != kind do continue
-			if !set do wgpu.RenderPassEncoderSetPipeline(pass, s.pipelines[kind])
-			set = true
-			wgpu.RenderPassEncoderSetBindGroup(pass, 0, s.group, {u32(i) * SOLID_STRIDE})
-			wgpu.RenderPassEncoderSetBindGroup(pass, 1, item.texture)
-			wgpu.RenderPassEncoderSetVertexBuffer(pass, 0, item.mesh.vertices, 0, wgpu.WHOLE_SIZE)
-			if item.mesh.indices != nil {
-				wgpu.RenderPassEncoderSetIndexBuffer(pass, item.mesh.indices, .Uint32, 0, wgpu.WHOLE_SIZE)
-				wgpu.RenderPassEncoderDrawIndexed(pass, item.mesh.count, 1, 0, 0, 0)
-			} else {
-				wgpu.RenderPassEncoderDraw(pass, item.mesh.count, 1, item.first, 0)
+		for item, i in s.items do if item.kind == kind {
+			if !set {
+				wgpu.RenderPassEncoderSetPipeline(pass, s.pipelines[kind])
+				wgpu.RenderPassEncoderSetBindGroup(pass, 2, s.shadow.group)
 			}
+			set = true
+			solid_draw_item(s, pass, item, i)
 		}
 	}
 }
@@ -424,12 +534,13 @@ shapes_destroy :: proc(s: ^Shapes) {
 	delete(s.opaque)
 	delete(s.blend)
 	delete(s.lines)
+	delete(s.signs)
 	s^ = {}
 }
 
 shape_triangle :: proc(s: ^Shapes, a, b, c: [3]f32, colour: [4]u8) {
 	n := linalg.normalize0(linalg.cross(b - a, c - a))
-	to := &s.opaque if colour.a == 255 else &s.blend
+	to := &s.blend if colour.a < 255 else &s.signs if s.sign else &s.opaque
 	append(to, Solid_Vertex{pos = a, normal = n, colour = colour}, Solid_Vertex{pos = b, normal = n, colour = colour}, Solid_Vertex{pos = c, normal = n, colour = colour})
 }
 
