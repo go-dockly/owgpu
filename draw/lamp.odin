@@ -8,18 +8,23 @@ package draw
 //
 // any time before solid_shadow, or without that before solid_draw; it lasts for
 // this frame. Shadows need solid_shadow, as the sun's do: a map to each of six
-// sides, into which everything within reach is drawn once more.
+// sides, into which everything within reach is drawn once more. What stands
+// there still, as a street with its lamps, has its maps kept: they are drawn anew
+// only once something within reach is another or somewhere else.
 
+import "core:hash"
 import "core:math"
+import "core:math/linalg"
+import "core:mem"
 import "core:slice"
 
 import "vendor:wgpu"
 
 import "../gpu"
 
-LAMPS_MOST :: 32 // that light a frame: the strongest
-LAMPS_THROW :: 4 // of which so many throw shadows
-LAMP_TEXELS :: 512 // the width of a map to one side
+LAMPS_MOST :: 128 // that light a frame: the strongest
+LAMPS_THROW :: 16 // of which so many throw shadows
+LAMP_TEXELS :: 384 // the width of a map to one side
 
 Lamp :: struct {
 	at:     [3]f32,
@@ -27,6 +32,8 @@ Lamp :: struct {
 	wide:   f32,    // half as wide as what shines. So far off it is half as bright, and nothing nearer than that throws a shadow, or a flame would be in its own wick's
 	reach:  f32,    // so far off there is none of it left
 	throws: bool,   // a shadow, if it is one of the strongest
+	way:    [3]f32, // where it shines to, of length 1, as from under a shade or out of a window; 0: all round
+	edge:   f32,    // and how far to the side: the cosine from that way at which its light begins. It is whole at 0.5 more
 }
 
 @(private)
@@ -34,7 +41,8 @@ LAMP_WGSL :: `
 struct Lamp {
 	at: vec4<f32>,    // and its reach
 	light: vec4<f32>, // and how wide it is
-	how: vec4<f32>,   // the first of its six maps, or below 0; the nearest that is in them
+	how: vec4<f32>,   // the first of its six maps, or below 0; the nearest that is in them; the edge
+	way: vec4<f32>,   // where it shines to, w 0: all round
 }
 
 // How far a map to one side reaches in depth, for what is m off along that way.
@@ -76,19 +84,21 @@ fn lamp_seen(l: Lamp, at: vec3<f32>, n: vec3<f32>, to: vec3<f32>, far: f32, c: f
 	return sum / f32(LAMP_LOOKS);
 }
 
-// How much of a lamp is left so far off it.
-fn lamp_left(l: Lamp, far: f32) -> f32 {
-	let end = max(1.0 - pow(far / l.at.w, 4.0), 0.0);
+// How much of a lamp is left so far off it, who sees it along to.
+fn lamp_left(l: Lamp, far: f32, to: vec3<f32>) -> f32 {
+	var end = max(1.0 - pow(far / l.at.w, 4.0), 0.0);
+	if (l.way.w > 0.0) { end *= sqrt(smoothstep(l.how.z, l.how.z + 0.5, -dot(to, l.way.xyz))); }
 	return end * end * l.light.w * l.light.w / (l.light.w * l.light.w + far * far);
 }
 `
-#assert(LAMPS_MOST <= 32) // a bit each
+#assert(LAMPS_MOST == 128) // a bit each, and in Frame
 
 @(private)
 Lamp_Params :: struct {
 	at:    [4]f32,
 	light: [4]f32,
 	how:   [4]f32,
+	way:   [4]f32,
 }
 
 @(private)
@@ -102,11 +112,12 @@ Lamps :: struct {
 	texels:  u32,
 	many:    int, // in this frame
 	throw:   int, // the first so many of them
+	keeps:   [LAMPS_THROW]u64, // what is in each six maps, as a number (lamp_scene); 0: nothing
+	drawn:   int, // of how many they were drawn anew, for tests
 }
 
 @(private)
-LAMP_STRIDE :: 2048
-#assert(size_of(Frame_Params) <= LAMP_STRIDE)
+LAMP_STRIDE :: (size_of(Frame_Params) + 255) / 256 * 256
 
 lamp_add :: proc(s: ^Shapes, l: Lamp) {
 	if l.reach > 0 && l.wide > 0 && max(l.light.r, l.light.g, l.light.b) > 0.002 do append(&s.lamps, l)
@@ -123,14 +134,14 @@ lamps_ready :: proc(s: ^Solid, view_proj: Mat4) {
 	for l in s.lamps {
 		if h.many == LAMPS_MOST do break
 		if !box_in_view(view_proj, l.at - l.reach, l.at + l.reach) do continue
-		s.how.lamps[h.many] = {{l.at.x, l.at.y, l.at.z, l.reach}, {l.light.r, l.light.g, l.light.b, l.wide}, {-1, min(l.wide, 0.5 * l.reach), 0, 0}}
+		s.how.lamps[h.many] = {{l.at.x, l.at.y, l.at.z, l.reach}, {l.light.r, l.light.g, l.light.b, l.wide}, {-1, min(l.wide, 0.5 * l.reach), l.edge, 0}, {l.way.x, l.way.y, l.way.z, 1 if l.way != 0 else 0}}
 		if l.throws && h.throw == h.many && h.throw < LAMPS_THROW do h.throw += 1
 		h.many += 1
 	}
 	if h.many == 0 do return
-	for item, i in s.items do if item.lit && item.kind != .Stand_In {
-		mask: u32
-		for l, k in s.how.lamps[:h.many] do if lamp_meets(l, item) do mask |= 1 << u32(k)
+	for item, i in s.items do if item.lit || item.haze {
+		mask: [4]u32
+		for l, k in s.how.lamps[:h.many] do if lamp_meets(l, item) do mask[k / 32] |= 1 << u32(k % 32)
 		solid_item_lamps(s, i, mask)
 	}
 }
@@ -181,6 +192,7 @@ lamp_maps_free :: proc(h: ^Lamps) {
 		wgpu.TextureRelease(h.texture)
 	}
 	h.texture, h.view, h.texels = nil, nil, 0
+	h.keeps = {}
 }
 
 @(private = "file")
@@ -212,11 +224,28 @@ lamps_shadow :: proc(g: ^gpu.Device, s: ^Solid, enc: wgpu.CommandEncoder) {
 		h.items = s.uniforms
 		for &b, i in h.groups do b = solid_group(g, s, h.sides, u64(i) * LAMP_STRIDE)
 	}
+	// whose maps are there already, then those of the others in the places left
+	scenes: [LAMPS_THROW]u64
+	taken: [LAMPS_THROW]bool
+	for k in 0 ..< h.throw {
+		scenes[k] = lamp_scene(s, s.how.lamps[k])
+		for kept, place in h.keeps do if kept == scenes[k] && !taken[place] {
+			taken[place] = true
+			s.how.lamps[k].how.x = f32(place * 6)
+			break
+		}
+	}
+	h.drawn = 0
 	for k in 0 ..< h.throw {
 		l := &s.how.lamps[k]
-		l.how.x = f32(k * 6)
+		if l.how.x >= 0 do continue
+		place := 0
+		for taken[place] do place += 1
+		taken[place], h.keeps[place] = true, scenes[k]
+		l.how.x = f32(place * 6)
+		h.drawn += 1
 		for side in 0 ..< 6 {
-			i := k * 6 + side
+			i := place * 6 + side
 			sees := lamp_side(l.at.xyz, side, l.how.y, l.at.w)
 			wgpu.QueueWriteBuffer(g.queue, h.sides, u64(i) * LAMP_STRIDE, &sees, size_of(sees)) // Frame_Params.sun: all that vs_sun asks for
 			pass := wgpu.CommandEncoderBeginRenderPass(enc, &{
@@ -225,7 +254,7 @@ lamps_shadow :: proc(g: ^gpu.Device, s: ^Solid, enc: wgpu.CommandEncoder) {
 			})
 			for cut in ([]bool{false, true}) {
 				wgpu.RenderPassEncoderSetPipeline(pass, s.shadow.pipelines[1 if cut else 0])
-				for item, n in s.items do if casts(item) && item.cut == cut && item.kind != .Stand_In {
+				for item, n in s.items do if casts(item) && item.cut == cut {
 					if !lamp_meets(l^, item) || !box_in_view(sees, item.lo, item.hi) do continue
 					solid_draw_item(s, pass, item, n, h.groups[i])
 				}
@@ -237,6 +266,36 @@ lamps_shadow :: proc(g: ^gpu.Device, s: ^Solid, enc: wgpu.CommandEncoder) {
 }
 #assert(offset_of(Frame_Params, sun) == 0)
 
+// All that is in a lamp's six maps, as a number: where it is, and what stands
+// within its reach and where. Shapes are made anew every frame, so of those the
+// corners themselves.
+@(private = "file")
+lamp_scene :: proc(s: ^Solid, l: Lamp_Params) -> u64 {
+	l := l
+	mix :: proc(value: ^$T, seed: u64) -> u64 {return hash.fnv64a(mem.ptr_to_bytes(value), seed)}
+	sum := mix(&l.at, 0xcbf29ce484222325)
+	sum = mix(&l.how.y, sum)
+	for item, i in s.items do if casts(item) && lamp_meets(l, item) {
+		if item.mesh.vertices == s.shape_vb {
+			for k := 0; k + 2 < len(s.opaque); k += 3 {
+				a, b, c := s.opaque[k].pos, s.opaque[k + 1].pos, s.opaque[k + 2].pos
+				if !lamp_meets(l, {lo = linalg.min(a, b, c), hi = linalg.max(a, b, c)}) do continue
+				corners := [3][3]f32{a, b, c}
+				sum = mix(&corners, sum)
+			}
+			continue
+		}
+		place, mesh, kind := solid_item_place(s, i), item.mesh, item.kind
+		sum = mix(&place, sum)
+		sum = mix(&mesh.vertices, sum)
+		sum = mix(&mesh.count, sum)
+		sum = mix(&mesh.lo, sum)
+		sum = mix(&mesh.hi, sum)
+		sum = mix(&kind, sum)
+	}
+	return max(sum, 1)
+}
+
 // What a lamp gives a surface that looks along n, without what stands between:
 // as the shader has it, for whoever checks that.
 lamp_falls :: proc(l: Lamp, at, n: [3]f32) -> [3]f32 {
@@ -244,6 +303,10 @@ lamp_falls :: proc(l: Lamp, at, n: [3]f32) -> [3]f32 {
 	far := math.sqrt(off.x * off.x + off.y * off.y + off.z * off.z)
 	if far >= l.reach || far <= 0 do return 0
 	end := 1 - math.pow(far / l.reach, 4)
+	if l.way != 0 {
+		u := clamp((-(off.x * l.way.x + off.y * l.way.y + off.z * l.way.z) / far - l.edge) / 0.5, 0, 1)
+		end *= math.sqrt(u * u * (3 - 2 * u))
+	}
 	c := max((off.x * n.x + off.y * n.y + off.z * n.z) / far, 0)
 	return l.light * (c * end * end * l.wide * l.wide / (l.wide * l.wide + far * far))
 }

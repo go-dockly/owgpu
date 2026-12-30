@@ -64,12 +64,12 @@ normals_follow_the_triangles :: proc(t: ^testing.T) {
 }
 
 // One triangle in three materials: rough and metal from a map, as plain factors,
-// and not said at all, which is no chrome.
+// and not said at all, which is no chrome. The first glows too.
 @(test)
 how_a_surface_shines :: proc(t: ^testing.T) {
 	TEXT :: `{"asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}],
 	"meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "material": 0}, {"attributes": {"POSITION": 0}, "material": 1}, {"attributes": {"POSITION": 0}, "material": 2}]}],
-	"materials": [{"pbrMetallicRoughness": {"metallicRoughnessTexture": {"index": 0}, "roughnessFactor": 0.5}},
+	"materials": [{"emissiveFactor": [0.5, 0, 0.25], "emissiveTexture": {"index": 0}, "extensions": {"KHR_materials_emissive_strength": {"emissiveStrength": 2}}, "pbrMetallicRoughness": {"metallicRoughnessTexture": {"index": 0}, "roughnessFactor": 0.5}},
 	{"pbrMetallicRoughness": {"metallicFactor": 0.25, "roughnessFactor": 0.75}}, {"pbrMetallicRoughness": {"baseColorFactor": [1, 0, 0, 1]}}],
 	"textures": [{"source": 0}],
 	"images": [{"uri": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4XmP43+AAAARBAcD1FHggAAAAAElFTkSuQmCC"}],
@@ -88,6 +88,9 @@ how_a_surface_shines :: proc(t: ^testing.T) {
 	testing.expect_value(t, m.images[0].texels[0], [4]u8{255, 128, 64, 255})
 	testing.expect_value(t, [3]f32{plain.rough, plain.metal, f32(plain.shine)}, [3]f32{0.75, 0.25, -1})
 	testing.expect_value(t, [3]f32{unsaid.rough, unsaid.metal, f32(unsaid.shine)}, [3]f32{1, 0, -1})
+	testing.expect_value(t, mapped.glow, [3]f32{1, 0, 0.5})
+	testing.expect_value(t, [2]int{mapped.glows, plain.glows}, [2]int{0, -1})
+	testing.expect_value(t, plain.glow, [3]f32{})
 }
 
 // Green goes up the image, unless the tangents a model brings say otherwise: here

@@ -21,6 +21,9 @@ package draw
 //   solid_draw(g, &s, pass, view_proj, keep = true), the capture, end the pass
 //   solid_shade(g, &s, enc, colour, depth)
 //
+// At night, or with lamps on the capture, solid_light instead: the capture is drawn
+// times what that says.
+//
 // It needs what solid_add calls `world` to be the world: everything in one
 // frame is then in the same metres, and the light comes from one side.
 
@@ -38,6 +41,8 @@ Sky :: struct {
 	soft:     f32, // how far a shadow's edge is spread to either side, in the world's units; 0: sharp
 	veil:     f32, // 0: all of the sun's light comes from where it stands; 1: from the whole sky round it
 	exposure: f32, // all that is lit comes out times this, as a camera opens up when the sun is low; 0: 1
+	dim:      [3]f32, // what the night leaves of all that light, red, green and blue; 0: it is day
+	lamps:    f32, // the exposure of what lamps give; 0: the same
 }
 
 // What the stand-ins stand for throws its own shadows, if one has them: a map of
@@ -67,6 +72,7 @@ Shadow :: struct {
 	pipelines: [2]wgpu.RenderPipeline, // [1]: cuts out what its texture does
 	hidden:    [Hidden]wgpu.RenderPipeline, // depth only, as the camera sees it
 	stand_in:  wgpu.RenderPipeline,
+	light:     wgpu.RenderPipeline, // solid_light's
 }
 
 // What the shaders know of a whole frame.
@@ -80,6 +86,7 @@ Frame_Params :: struct {
 	own:    Mat4,   // Behind's sun
 	own_how: [4]f32, // a texel's width in its u and v, and in the world; its off; 0: there is none, 1: without a map, 2: with
 	eye:    [4]f32, // eye_of
+	dim:    [4]f32, // the sky's; the lamps' exposure
 	lamps:  [LAMPS_MOST]Lamp_Params,
 }
 
@@ -173,6 +180,7 @@ shadow_destroy :: proc(h: ^Shadow) {
 	for p in h.pipelines do if p != nil do wgpu.RenderPipelineRelease(p)
 	for p in h.hidden do if p != nil do wgpu.RenderPipelineRelease(p)
 	if h.stand_in != nil do wgpu.RenderPipelineRelease(h.stand_in)
+	if h.light != nil do wgpu.RenderPipelineRelease(h.light)
 	if h.pl != nil do wgpu.PipelineLayoutRelease(h.pl)
 	if h.sampler != nil do wgpu.SamplerRelease(h.sampler)
 	if h.bgl != nil do wgpu.BindGroupLayoutRelease(h.bgl)
@@ -185,9 +193,12 @@ shadow_destroy :: proc(h: ^Shadow) {
 // those of their shapes.
 solid_shadow :: proc(g: ^gpu.Device, s: ^Solid, enc: wgpu.CommandEncoder, view_proj: Mat4, sun: Light, sky := Sky{}, texels: u32 = SHADOW_TEXELS, behind: Maybe(Behind) = nil) {
 	solid_ready(g, s, view_proj)
+	exposure := sky.exposure if sky.exposure > 0 else 1
+	dim := sky.dim if sky.dim != 0 else 1
+	s.how.dim = {dim.r, dim.g, dim.b, sky.lamps if sky.lamps > 0 else exposure}
 	fit, ok := sun_over(s, view_proj, sun.dir, texels, sky.soft)
 	if !ok {
-		if s.lamp.throw == 0 do return
+		s.how.how.z, s.how.how.w = exposure, sky.veil
 		shadow_bind(g, &s.shadow, &s.lamp, nil)
 		lamps_shadow(g, s, enc)
 		wgpu.QueueWriteBuffer(g.queue, s.frame, 0, &s.how, size_of(Frame_Params))
@@ -202,7 +213,7 @@ solid_shadow :: proc(g: ^gpu.Device, s: ^Solid, enc: wgpu.CommandEncoder, view_p
 	s.how = {
 		sun = fit.sun, texel = {1 / f32(texels), 1 / f32(texels), fit.texel, 2 if stand_ins else 1},
 		how = {sky.soft, 0, sky.exposure, sky.veil},
-		eye = s.how.eye, lamps = s.how.lamps,
+		eye = s.how.eye, dim = s.how.dim, lamps = s.how.lamps,
 	}
 	if given do s.how.own, s.how.own_how = own.sun, {1 / f32(max(own.texels, 1)), own.texel, own.off, 2 if own.map_ != nil else 1}
 	from, to: [2]f32 = max(f32), min(f32)
@@ -247,8 +258,8 @@ casts :: proc(item: Item) -> bool {return item.lit && (item.kind == .Opaque || i
 //
 // sunk: how far a thing may be sunk into the capture, in the stand-ins' units:
 // what is seen there is the capture, with the shadow on it.
-solid_shade :: proc(g: ^gpu.Device, s: ^Solid, enc: wgpu.CommandEncoder, colour, depth: wgpu.TextureView, mark: Maybe([3]f32) = nil, sunk: f32 = 0) {
-	defer solid_forget(s)
+solid_shade :: proc(g: ^gpu.Device, s: ^Solid, enc: wgpu.CommandEncoder, colour, depth: wgpu.TextureView, mark: Maybe([3]f32) = nil, sunk: f32 = 0, keep := false) {
+	defer if !keep do solid_forget(s)
 	any_of :: proc(s: ^Solid, stand_in: bool) -> bool {
 		for item in s.items do if casts(item) && (item.kind == .Stand_In) == stand_in do return true
 		return false
@@ -268,13 +279,73 @@ solid_shade :: proc(g: ^gpu.Device, s: ^Solid, enc: wgpu.CommandEncoder, colour,
 	wgpu.RenderPassEncoderSetBindGroup(pass, 2, s.shadow.group)
 	// where a thing is in front of the capture, or the capture of itself, the
 	// shadow behind that is not seen
+	hide(s, pass)
+	wgpu.RenderPassEncoderSetPipeline(pass, s.shadow.stand_in)
+	for item, i in s.items do if item.kind == .Stand_In do solid_draw_item(s, pass, item, i)
+	wgpu.RenderPassEncoderEnd(pass)
+	wgpu.RenderPassEncoderRelease(pass)
+}
+
+// The see-through ones, smoke, flames and what glows, over a picture that others
+// have drawn into since solid_draw(haze = false): before the things and what the
+// stand-ins stand for, not through them. Then forgets all. A pass of its own, in
+// the same submit; colour, depth, sunk: as for solid_shade.
+solid_haze :: proc(g: ^gpu.Device, s: ^Solid, enc: wgpu.CommandEncoder, colour, depth: wgpu.TextureView, sunk: f32 = 0) {
+	defer solid_forget(s)
+	any_: bool
+	for item in s.items do any_ |= item.kind == .Blend
+	if !s.ready || !any_ do return
+	s.how.mark.w = sunk // as solid_shade and solid_light have it
+	wgpu.QueueWriteBuffer(g.queue, s.frame, 0, &s.how, size_of(Frame_Params))
+	pass := wgpu.CommandEncoderBeginRenderPass(enc, &{
+		label = "haze", colorAttachmentCount = 1,
+		colorAttachments = &wgpu.RenderPassColorAttachment{view = colour, depthSlice = wgpu.DEPTH_SLICE_UNDEFINED, loadOp = .Load, storeOp = .Store},
+		depthStencilAttachment = &wgpu.RenderPassDepthStencilAttachment{view = depth, depthLoadOp = .Clear, depthStoreOp = .Discard, depthClearValue = 1},
+	})
+	wgpu.RenderPassEncoderSetBindGroup(pass, 2, s.shadow.group)
+	hide(s, pass)
+	wgpu.RenderPassEncoderSetPipeline(pass, s.pipelines[.Blend])
+	for item, i in s.items do if item.kind == .Blend do solid_draw_item(s, pass, item, i)
+	wgpu.RenderPassEncoderEnd(pass)
+	wgpu.RenderPassEncoderRelease(pass)
+}
+
+// The depths of the things and of the stand-ins, and nothing to see.
+@(private)
+hide :: proc(s: ^Solid, pass: wgpu.RenderPassEncoder) {
 	for p, which in s.shadow.hidden {
 		KIND := [Hidden]Solid_Kind{.Two_Sided = .Two_Sided, .Opaque = .Opaque, .Stand_In = .Stand_In}
 		wgpu.RenderPassEncoderSetPipeline(pass, p)
 		for item, i in s.items do if item.kind == KIND[which] do solid_draw_item(s, pass, item, i)
 	}
-	wgpu.RenderPassEncoderSetPipeline(pass, s.shadow.stand_in)
-	for item, i in s.items do if item.kind == .Stand_In do solid_draw_item(s, pass, item, i)
+}
+
+LIGHT_FORMAT :: wgpu.TextureFormat.RGBA16Float
+
+// All the light on what the stand-ins stand for, for whoever draws it: what each
+// pixel's colour is to be multiplied by, the shadows of things in it already, so
+// no solid_shade comes after. After solid_shadow, before solid_draw. light: a
+// target of LIGHT_FORMAT, any size, of the same view; depth: one of its size.
+// sunk: as for solid_shade. Where there is no stand-in, only the night is.
+solid_light :: proc(g: ^gpu.Device, s: ^Solid, enc: wgpu.CommandEncoder, light, depth: wgpu.TextureView, sunk: f32 = 0) {
+	s.how.how.y, s.how.mark = 0, {1, 1, 1, sunk}
+	wgpu.QueueWriteBuffer(g.queue, s.frame, 0, &s.how, size_of(Frame_Params))
+	k := s.how.dim if s.ready else 1
+	for &c in k do c = math.pow(c, 1 / 2.2)
+	pass := wgpu.CommandEncoderBeginRenderPass(enc, &{
+		label = "light", colorAttachmentCount = 1,
+		colorAttachments = &wgpu.RenderPassColorAttachment{view = light, depthSlice = wgpu.DEPTH_SLICE_UNDEFINED, loadOp = .Clear, storeOp = .Store, clearValue = {f64(k.r), f64(k.g), f64(k.b), 1}},
+		depthStencilAttachment = &wgpu.RenderPassDepthStencilAttachment{view = depth, depthLoadOp = .Clear, depthStoreOp = .Discard, depthClearValue = 1},
+	})
+	set := false
+	for item, i in s.items do if item.kind == .Stand_In {
+		if !set {
+			wgpu.RenderPassEncoderSetPipeline(pass, s.shadow.light)
+			wgpu.RenderPassEncoderSetBindGroup(pass, 2, s.shadow.group)
+		}
+		set = true
+		solid_draw_item(s, pass, item, i)
+	}
 	wgpu.RenderPassEncoderEnd(pass)
 	wgpu.RenderPassEncoderRelease(pass)
 }
@@ -283,7 +354,7 @@ solid_shade :: proc(g: ^gpu.Device, s: ^Solid, enc: wgpu.CommandEncoder, colour,
 @(private)
 shade_init :: proc(g: ^gpu.Device, s: ^Solid, attributes: []wgpu.VertexAttribute) -> bool {
 	attributes := attributes
-	make :: proc(g: ^gpu.Device, s: ^Solid, attributes: []wgpu.VertexAttribute, place, entry: string, cull: wgpu.CullMode, shade: bool) -> wgpu.RenderPipeline {
+	make :: proc(g: ^gpu.Device, s: ^Solid, attributes: []wgpu.VertexAttribute, place, entry: string, cull: wgpu.CullMode, shade: bool, light := false) -> wgpu.RenderPipeline {
 		times := wgpu.BlendState{ // what is there, times this
 			color = {operation = .Add, srcFactor = .Dst, dstFactor = .Zero},
 			alpha = {operation = .Add, srcFactor = .Zero, dstFactor = .One},
@@ -296,7 +367,7 @@ shade_init :: proc(g: ^gpu.Device, s: ^Solid, attributes: []wgpu.VertexAttribute
 			},
 			fragment = &{
 				module = s.module, entryPoint = entry, targetCount = 1,
-				targets = &wgpu.ColorTargetState{format = g.config.format, blend = &times if shade else nil, writeMask = wgpu.ColorWriteMaskFlags_All if shade else {}},
+				targets = &wgpu.ColorTargetState{format = LIGHT_FORMAT if light else g.config.format, blend = &times if shade else nil, writeMask = wgpu.ColorWriteMaskFlags_All if shade || light else {}},
 			},
 			primitive = {topology = .TriangleList, frontFace = .CCW, cullMode = cull},
 			depthStencil = &{
@@ -313,8 +384,9 @@ shade_init :: proc(g: ^gpu.Device, s: ^Solid, attributes: []wgpu.VertexAttribute
 		.Stand_In  = make(g, s, attributes, "vs_stand_in", "fs_hidden", .Back, false),
 	}
 	h.stand_in = make(g, s, attributes, "vs_stand_in", "fs_stand_in", .Back, true)
+	h.light = make(g, s, attributes, "vs_main", "fs_light", .Back, false, light = true)
 	for p in h.hidden do if p == nil do return false
-	return h.stand_in != nil
+	return h.stand_in != nil && h.light != nil
 }
 
 // Where the map lies.

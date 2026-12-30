@@ -12,7 +12,7 @@ package glb
 // sandbox's.
 //
 // Of the materials the base colour is read, how rough and how metallic they are,
-// each a factor and a texture, and their normal maps. Not what glows.
+// each a factor and a texture, their normal maps, and how they glow.
 // Colours are taken as they are stored, as the splats' are. Skins and morph targets are left at rest.
 
 import "core:encoding/base64"
@@ -48,10 +48,12 @@ Material :: struct {
 	shine:  int,    // into images; -1: none
 	normal: int,    // into images; -1: none. Red leans along u, green up the image, against v
 	bump:   [2]f32, // how much of its red and green counts; the green less than 0 where the model's own tangents say it leans down the image
+	glow:   [3]f32, // light of its own, not as it is stored; times the image's
+	glows:  int,    // into images, a colour as it is stored; -1: none
 }
 
 // Of a part without a material, or one that says nothing of it.
-DULL :: Material{1, -1, 1, 0, -1, -1, 0}
+DULL :: Material{1, -1, 1, 0, -1, -1, 0, 0, -1}
 
 Image :: struct {
 	w, h:   int,
@@ -87,7 +89,7 @@ load :: proc(path: string, apart := false) -> (m: Model, err: string) {
 	used := make([]bool, len(data.images), context.temp_allocator) // by something that is read
 	for &mat in data.materials {
 		pbr := &mat.pbr_metallic_roughness
-		for t in ([]^cgltf.texture{pbr.base_color_texture.texture, pbr.metallic_roughness_texture.texture, mat.normal_texture.texture}) do if t != nil && t.image_ != nil do used[cgltf.image_index(data, t.image_)] = true
+		for t in ([]^cgltf.texture{pbr.base_color_texture.texture, pbr.metallic_roughness_texture.texture, mat.normal_texture.texture, mat.emissive_texture.texture}) do if t != nil && t.image_ != nil do used[cgltf.image_index(data, t.image_)] = true
 	}
 	for &im, i in data.images {
 		if !used[i] do continue
@@ -105,6 +107,10 @@ load :: proc(path: string, apart := false) -> (m: Model, err: string) {
 			return k if len(m.images[k].texels) > 0 else -1
 		}
 		if out.normal = image_of(m, data, mat.normal_texture.texture); out.normal >= 0 do out.bump = mat.normal_texture.scale
+		if out.glow = mat.emissive_factor; out.glow != 0 {
+			out.glows = image_of(m, data, mat.emissive_texture.texture)
+			if mat.has_emissive_strength do out.glow *= mat.emissive_strength.emissive_strength
+		}
 		if mat.has_pbr_metallic_roughness {
 			pbr := &mat.pbr_metallic_roughness
 			out.colour = pbr.base_color_factor

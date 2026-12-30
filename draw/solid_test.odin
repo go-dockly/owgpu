@@ -54,9 +54,12 @@ shapes_are_closed_and_face_out :: proc(t: ^testing.T) {
 see_through_shapes_are_kept_apart :: proc(t: ^testing.T) {
 	s: Shapes
 	defer shapes_destroy(&s)
-	shape_box(&s, 0, 1, {1, 2, 3, 254})
-	testing.expect_value(t, len(s.opaque), 0)
-	testing.expect_value(t, len(s.blend), 36)
+	shape_box(&s, 0, 1, {255, 255, 255, 255})
+	shape_box(&s, 0, 1, {255, 255, 255, 100})
+	testing.expect_value(t, [3]int{len(s.opaque), len(s.haze), len(s.blend)}, [3]int{36, 36, 0})
+	s.sign = true // a mark is as bright at night
+	shape_box(&s, 0, 1, {255, 255, 255, 100})
+	testing.expect_value(t, [3]int{len(s.opaque), len(s.haze), len(s.blend)}, [3]int{36, 36, 36})
 	shape_box_edges(&s, 0, 1, 255)
 	testing.expect_value(t, len(s.lines), 24)
 }

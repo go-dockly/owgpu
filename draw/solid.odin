@@ -22,12 +22,12 @@ import "../gpu"
 SOLID_WGSL :: LAMP_WGSL + `
 struct Item {
 	mvp: mat4x4<f32>,
-	turn: mat4x4<f32>, // normals: the inverse transpose of the mesh's place
+	turn: mat4x4<f32>, // normals: the inverse transpose of the mesh's place; in the fourth column, which that has no use for, how it glows by itself
 	tint: vec4<f32>,
 	light: vec4<f32>,  // where the sun shines to, and in w the share of light that is everywhere; 1: flat, the colours as they are
 	place: mat4x4<f32>, // the mesh's in the world
 	shine: vec4<f32>,   // how rough and how metallic, times what the map says; how much its normal map's x and y count, 0: there is none
-	lamps: vec4<u32>,   // in x a bit for each lamp that reaches it
+	lamps: vec4<u32>,   // a bit for each lamp that reaches it, 32 in each
 }
 struct Frame { // shadow.odin
 	sun: mat4x4<f32>,
@@ -38,7 +38,8 @@ struct Frame { // shadow.odin
 	own: mat4x4<f32>,
 	own_how: vec4<f32>,
 	eye: vec4<f32>, // where it is looked from; w 0: from far that way
-	lamps: array<Lamp, 32>,
+	dim: vec4<f32>, // what the night leaves of the sun's and the sky's light; and times what the lamps' comes out
+	lamps: array<Lamp, 128>,
 }
 @group(0) @binding(0) var<uniform> D: Item;
 @group(0) @binding(1) var<uniform> F: Frame;
@@ -51,6 +52,7 @@ struct Frame { // shadow.odin
 @group(3) @binding(0) var shine_map: texture_2d<f32>; // rough, metal
 @group(3) @binding(1) var shine_samp: sampler;
 @group(3) @binding(2) var normal_map: texture_2d<f32>; // x along u, y up the image
+@group(3) @binding(3) var glow_map: texture_2d<f32>;
 
 struct V {
 	@invariant @builtin(position) pos: vec4<f32>,
@@ -140,6 +142,7 @@ fn counts(c: f32) -> f32 { return select(1.0, smoothstep(0.0, 0.25, c), F.how.w 
 // not half the number but 0.73 of it. What a surface sends back is its own light
 // times what falls on it, so its stored colour times this is the same.
 fn stored(light: f32) -> f32 { return pow(max(light, 0.0), 1.0 / 2.2); }
+fn stored3(light: vec3<f32>) -> vec3<f32> { return pow(max(light, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2)); }
 
 // The normal that a normal map gives a place whose own is n. No vertex says which
 // way u and v run there: that is seen from how they and the place change from
@@ -215,26 +218,49 @@ struct Lit {
 fn lamps(at: vec3<f32>, n: vec3<f32>, flat_: vec3<f32>, colour: vec3<f32>, rough: f32, metal: f32, shines: bool) -> Lit {
 	var sum = Lit(vec3<f32>(0.0), vec3<f32>(0.0));
 	let eye = normalize(F.eye.xyz - at * F.eye.w);
-	for (var left = D.lamps.x; left != 0u; left &= left - 1u) {
-		let l = F.lamps[firstTrailingBit(left)];
-		let off = l.at.xyz - at;
-		let far = length(off);
-		if (far >= l.at.w || far < 1e-4) { continue; }
-		let to = off / far;
-		let c = dot(n, to);
-		let g = dot(flat_, to);
-		if (c <= 0.0 || g <= 0.0) { continue; }
-		let falls_ = l.light.rgb * (lamp_left(l, far) * lamp_seen(l, at, flat_, to, far, g));
-		sum.on += falls_ * c;
-		if (shines) { sum.back += falls_ * glint(n, eye, to, max(dot(n, eye), 0.01), c, mix(vec3<f32>(0.04), colour, metal), rough); }
+	for (var word = 0u; word < 4u; word++) {
+		for (var left = D.lamps[word]; left != 0u; left &= left - 1u) {
+			let l = F.lamps[word * 32u + firstTrailingBit(left)];
+			let off = l.at.xyz - at;
+			let far = length(off);
+			if (far >= l.at.w || far < 1e-4) { continue; }
+			let to = off / far;
+			let c = dot(n, to);
+			let g = dot(flat_, to);
+			if (c <= 0.0 || g <= 0.0) { continue; }
+			let left_ = lamp_left(l, far, to);
+			if (left_ <= 0.0) { continue; }
+			let falls_ = l.light.rgb * (left_ * lamp_seen(l, at, flat_, to, far, g));
+			sum.on += falls_ * c;
+			if (shines) { sum.back += falls_ * glint(n, eye, to, max(dot(n, eye), 0.01), c, mix(vec3<f32>(0.04), colour, metal), rough); }
+		}
 	}
 	sum.back *= 1.0 - smoothstep(0.6, 1.0, rough);
+	return sum;
+}
+
+// The same for what has no surface: smoke, dust. It is lit from wherever a lamp is.
+fn lamps_in(at: vec3<f32>) -> vec3<f32> {
+	var sum = vec3<f32>(0.0);
+	for (var word = 0u; word < 4u; word++) {
+		for (var left = D.lamps[word]; left != 0u; left &= left - 1u) {
+			let l = F.lamps[word * 32u + firstTrailingBit(left)];
+			let off = l.at.xyz - at;
+			let far = max(length(off), 1e-4);
+			if (far < l.at.w) { sum += l.light.rgb * (0.5 * lamp_left(l, far, off / far)); }
+		}
+	}
 	return sum;
 }
 
 // pane: it is seen through, and what shines on it hides what is behind.
 fn shade(v: V, front: bool, pane: bool) -> vec4<f32> {
 	let albedo = textureSample(image, samp, v.uv) * D.tint * v.colour;
+	if (D.light.w == 1.0) { // as it is; or HAZE, which has its light from all round
+		if (any(D.light.xyz != vec3<f32>(0.0)) || all(F.dim.rgb == vec3<f32>(1.0))) { return albedo; }
+		// by day smoke is painted as it looks beside its fire
+		return vec4<f32>(albedo.rgb * stored3(F.dim.rgb + lamps_in(v.at) * (1.0 - max(F.dim.r, max(F.dim.g, F.dim.b)))), albedo.a);
+	}
 	var kind = textureSample(shine_map, shine_samp, v.uv).rg * D.shine.xy;
 	let dull = kind.x >= 1.0 && kind.y == 0.0;
 	let side = select(-1.0, 1.0, front);
@@ -267,21 +293,28 @@ fn shade(v: V, front: bool, pane: bool) -> vec4<f32> {
 	// as it leans from the surface at large, which is lit as if it had none
 	let round = D.light.w * (1.0 + 0.7 * (n.y - flat_.y * side));
 	let light = round + (1.0 - D.light.w) * d;
-	let open = select(1.0, F.how.z, D.light.w < 1.0 && F.how.z > 0.0);
-	if (D.light.w == 1.0 || (dull && D.lamps.x == 0u)) { return vec4<f32>(albedo.rgb * stored(light * open), albedo.a); }
+	let open = select(1.0, F.how.z, F.how.z > 0.0);
+	let lamps_there = any(D.lamps != vec4<u32>(0u));
+	var glow = vec3<f32>(D.turn[0].w, D.turn[1].w, D.turn[2].w);
+	let glows = any(glow > vec3<f32>(0.0));
+	if (dull && !lamps_there && !glows && all(F.dim.rgb == vec3<f32>(1.0))) { return vec4<f32>(albedo.rgb * stored(light * open), albedo.a); }
+	if (glows) { glow *= pow(textureSample(glow_map, shine_samp, v.uv).rgb, vec3<f32>(2.2)); }
+	let day = open * F.dim.rgb;
 	let colour = clamp(albedo.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
 	var lit = Lit(vec3<f32>(0.0), vec3<f32>(0.0));
-	if (D.lamps.x != 0u) { lit = lamps(v.at, n, flat_ * side, colour, kind.x, kind.y, !dull); }
-	if (dull) { return vec4<f32>(albedo.rgb * pow((light + lit.on) * open, vec3<f32>(1.0 / 2.2)), albedo.a); }
-	let own = pow(max(albedo.rgb, vec3<f32>(0.0)), vec3<f32>(2.2)) * (light + lit.on) * (1.0 - 0.5 * kind.y);
-	let back = sheen(n, v.at, colour, kind.x, kind.y, past_all, faces) + lit.back;
+	if (lamps_there) { lit = lamps(v.at, n, flat_ * side, colour, kind.x, kind.y, !dull); }
+	let on = light * day + lit.on * F.dim.w;
+	if (dull && !glows) { return vec4<f32>(albedo.rgb * stored3(on), albedo.a); }
+	let own = pow(max(albedo.rgb, vec3<f32>(0.0)), vec3<f32>(2.2)) * on * (1.0 - 0.5 * kind.y);
+	var back = lit.back * F.dim.w + glow;
+	if (!dull) { back += sheen(n, v.at, colour, kind.x, kind.y, past_all, faces) * day; }
 	var a = albedo.a;
 	var sum = own + back;
 	if (pane) {
-		a = a + (1.0 - a) * min(max(back.r, max(back.g, back.b)) * open, 1.0);
+		a = a + (1.0 - a) * min(max(back.r, max(back.g, back.b)), 1.0);
 		sum = (own * albedo.a + back) / max(a, 1e-4);
 	}
-	return vec4<f32>(pow(sum * open, vec3<f32>(1.0 / 2.2)), a);
+	return vec4<f32>(stored3(sum), a);
 }
 
 @fragment
@@ -327,6 +360,41 @@ fn fs_stand_in(v: V) -> @location(0) vec4<f32> {
 	let sun = (1.0 - D.light.w) * falls(c);
 	let both = min(own, past(0, v.at, n, c));
 	return vec4<f32>(vec3<f32>(stored((D.light.w + sun * mix(1.0, both, counts(c))) / (D.light.w + sun * mix(1.0, own, counts(c))))), 1.0);
+}
+
+// All the light there is on what a stand-in stands for, as its colour is to be
+// multiplied by: what the night leaves of the light it was captured in, less the
+// shadows of things, and the lamps'. For whoever draws the capture (solid_light).
+// It is not the capture's real shape, so a lamp is not taken at its word where its
+// light would only graze.
+@fragment
+fn fs_light(v: V) -> @location(0) vec4<f32> {
+	let n = v.normal / max(length(v.normal), 1e-20);
+	let c = dot(n, -D.light.xyz);
+	var day = 1.0;
+	if (F.texel.w == 2.0 && c > 0.0) {
+		let own = past(1, v.at + n * F.mark.w - D.light.xyz * F.own_how.z, n, c);
+		if (own > 0.0) {
+			let sun = (1.0 - D.light.w) * falls(c);
+			let both = min(own, past(0, v.at, n, c));
+			day = (D.light.w + sun * mix(1.0, both, counts(c))) / (D.light.w + sun * mix(1.0, own, counts(c)));
+		}
+	}
+	var sum = F.dim.rgb * day;
+	for (var word = 0u; word < 4u; word++) {
+		for (var left = D.lamps[word]; left != 0u; left &= left - 1u) {
+			let l = F.lamps[word * 32u + firstTrailingBit(left)];
+			let off = l.at.xyz - v.at;
+			let far = max(length(off), 1e-4);
+			let to = off / far;
+			let g = dot(n, to);
+			let onto = smoothstep(-0.05, 0.2, g) * (0.3 + 0.7 * max(g, 0.0));
+			if (far >= l.at.w || onto <= 0.0) { continue; }
+			let left_ = lamp_left(l, far, to);
+			if (left_ > 0.0) { sum += l.light.rgb * (onto * left_ * lamp_seen(l, v.at + n * F.mark.w, n, to, far, max(g, 0.2))); }
+		}
+	}
+	return vec4<f32>(stored3(sum), 1.0);
 }
 
 // in the way of that, and not drawn
@@ -393,6 +461,7 @@ Light :: struct {
 }
 
 FLAT :: Light{{0, -1, 0}, 1} // no shading: the colours as they are
+HAZE :: Light{0, 1} // the same by day, but dark at night and lit by lamps from any side: smoke, dust, thin lines
 
 // How a surface throws light back, apart from its colour.
 Shine :: struct {
@@ -400,9 +469,10 @@ Shine :: struct {
 	metal: f32, // 0 or 1
 	bump:  [2]f32, // how much the normal map's x and y count; y less than 0: it goes down the image
 	maps:  ^Solid_Surface, // times those; nil: all of it the same, and even
+	glow:  [3]f32, // light of its own, as Lamp.light has it; times the map's. It lights nothing else
 }
 
-DULL :: Shine{1, 0, 0, nil}
+DULL :: Shine{1, 0, 0, nil, 0}
 
 // The maps of a material that are no colours, together. Not theirs: they have to
 // stay as long as this.
@@ -420,6 +490,7 @@ Item :: struct {
 	first:   u32,    // vertex; for the shapes, which share a buffer
 	cut:     bool,   // its texture has holes
 	lit:     bool,   // not FLAT
+	haze:    bool,   // HAZE
 	lo, hi:  [3]f32, // the box round it, in the world
 }
 
@@ -431,7 +502,7 @@ Item_Params :: struct {
 	light: [4]f32,
 	place: matrix[4, 4]f32,
 	shine: [4]f32,
-	lamps: [4]u32, // in x a bit for each of the frame's that reaches it
+	lamps: [4]u32, // a bit for each of the frame's that reaches it
 }
 
 SOLID_STRIDE :: 256 // WebGPU's largest minUniformBufferOffsetAlignment
@@ -440,6 +511,7 @@ SOLID_STRIDE :: 256 // WebGPU's largest minUniformBufferOffsetAlignment
 Shapes :: struct {
 	opaque: [dynamic]Solid_Vertex, // triangles
 	blend:  [dynamic]Solid_Vertex, // triangles
+	haze:   [dynamic]Solid_Vertex, // the same of what is no sign: HAZE
 	lines:  [dynamic]Solid_Vertex, // pairs
 	signs:  [dynamic]Solid_Vertex, // triangles
 	sign:   bool, // while set, what is opaque goes to the signs: marks, sparks and the like, which are not there, so no light falls on them and they cast no shadow
@@ -496,10 +568,11 @@ solid_init :: proc(g: ^gpu.Device) -> (s: Solid, ok: bool) {
 		fmt.eprintln("solid: no pipeline for shadows (the error is printed above)")
 		return s, false
 	}
-	maps := [3]wgpu.BindGroupLayoutEntry{
+	maps := [4]wgpu.BindGroupLayoutEntry{
 		{binding = 0, visibility = {.Fragment}, texture = {sampleType = .Float, viewDimension = ._2D}},
 		{binding = 1, visibility = {.Fragment}, sampler = {type = .Filtering}},
 		{binding = 2, visibility = {.Fragment}, texture = {sampleType = .Float, viewDimension = ._2D}},
+		{binding = 3, visibility = {.Fragment}, texture = {sampleType = .Float, viewDimension = ._2D}},
 	}
 	s.surfaces = wgpu.DeviceCreateBindGroupLayout(g.device, &{label = "solid surface", entryCount = len(maps), entries = &maps[0]})
 	layouts := [4]wgpu.BindGroupLayout{s.bgl[0], s.bgl[1], s.shadow.bgl, s.surfaces}
@@ -723,13 +796,14 @@ normal_halve :: proc(texels: [][2]i8, size: [2]u32) -> [2]u32 {
 	return to
 }
 
-// shine: solid_shine's, normal: solid_normal's; nil or empty: none.
-solid_surface :: proc(g: ^gpu.Device, s: ^Solid, shine, normal: ^Solid_Texture) -> (m: Solid_Surface) {
+// shine: solid_shine's, normal: solid_normal's, glow: solid_texture's; nil or empty: none.
+solid_surface :: proc(g: ^gpu.Device, s: ^Solid, shine, normal: ^Solid_Texture, glow: ^Solid_Texture = nil) -> (m: Solid_Surface) {
 	m.uneven = normal != nil && normal.view != nil
-	e := [3]wgpu.BindGroupEntry{
+	e := [4]wgpu.BindGroupEntry{
 		{binding = 0, textureView = shine.view if shine != nil && shine.view != nil else s.white.view},
 		{binding = 1, sampler = s.smooth},
 		{binding = 2, textureView = normal.view if m.uneven else s.white.view},
+		{binding = 3, textureView = glow.view if glow != nil && glow.view != nil else s.white.view},
 	}
 	m.group = wgpu.DeviceCreateBindGroup(g.device, &{label = "solid surface", layout = s.surfaces, entryCount = len(e), entries = &e[0]})
 	return
@@ -814,6 +888,7 @@ solid_add :: proc(s: ^Solid, m: Solid_Mesh, view_proj, world: Mat4, kind := Soli
 add_item :: proc(s: ^Solid, item: Item, view_proj, world: Mat4, light: Light, tint: [4]f32, shine := DULL) {
 	item := item
 	item.lit = light.ambient < 1
+	item.haze = light == HAZE
 	item.lo, item.hi = box_seen(world, item.mesh.lo, item.mesh.hi)
 	d := linalg.normalize0(light.dir)
 	params := Item_Params{
@@ -824,6 +899,7 @@ add_item :: proc(s: ^Solid, item: Item, view_proj, world: Mat4, light: Light, ti
 		place = world,
 		shine = {shine.rough, shine.metal, shine.bump.x, shine.bump.y},
 	}
+	for c, i in shine.glow do params.turn[3, i] = c
 	slot: [SOLID_STRIDE]u8
 	(^Item_Params)(&slot)^ = params
 	append(&s.items, item)
@@ -836,7 +912,7 @@ solid_ready :: proc(g: ^gpu.Device, s: ^Solid, view_proj: Mat4) {
 	if s.ready do return
 	s.ready = true
 	// the shapes: one buffer, a part a kind
-	total := len(s.opaque) + len(s.signs) + len(s.blend) + len(s.lines)
+	total := len(s.opaque) + len(s.signs) + len(s.haze) + len(s.blend) + len(s.lines)
 	if total > 0 {
 		bytes := u64(total * size_of(Solid_Vertex))
 		if bytes > s.shape_bytes {
@@ -855,6 +931,7 @@ solid_ready :: proc(g: ^gpu.Device, s: ^Solid, view_proj: Mat4) {
 		part(g, s, .Two_Sided, s.opaque[:], &first, view_proj, s.light)
 		part(g, s, .Two_Sided, s.signs[:], &first, view_proj)
 		part(g, s, .Lines, s.lines[:], &first, view_proj)
+		part(g, s, .Blend, s.haze[:], &first, view_proj, HAZE)
 		part(g, s, .Blend, s.blend[:], &first, view_proj)
 	}
 	if len(s.items) == 0 do return
@@ -866,7 +943,7 @@ solid_ready :: proc(g: ^gpu.Device, s: ^Solid, view_proj: Mat4) {
 		s.uniforms = wgpu.DeviceCreateBuffer(g.device, &{label = "solid uniforms", usage = {.Uniform, .CopyDst}, size = u64(s.room) * SOLID_STRIDE})
 		s.group = solid_group(g, s, s.frame, 0)
 	}
-	s.how = {eye = eye_of(view_proj)}
+	s.how = {eye = eye_of(view_proj), dim = 1}
 	lamps_ready(s, view_proj)
 	wgpu.QueueWriteBuffer(g.queue, s.uniforms, 0, raw_data(s.params), uint(len(s.params) * SOLID_STRIDE))
 	wgpu.QueueWriteBuffer(g.queue, s.frame, 0, &s.how, size_of(Frame_Params)) // no shadows, unless solid_shadow says so next
@@ -880,7 +957,10 @@ solid_group :: proc(g: ^gpu.Device, s: ^Solid, frame: wgpu.Buffer, offset: u64) 
 }
 
 @(private)
-solid_item_lamps :: proc(s: ^Solid, i: int, mask: u32) {(^Item_Params)(&s.params[i]).lamps.x = mask}
+solid_item_lamps :: proc(s: ^Solid, i: int, mask: [4]u32) {(^Item_Params)(&s.params[i]).lamps = mask}
+
+@(private)
+solid_item_place :: proc(s: ^Solid, i: int) -> Mat4 {return (^Item_Params)(&s.params[i]).place}
 
 // Where a camera looks from, w 1; or if that is endlessly far, as without
 // perspective, the way there, w 0. It is what falls on the middle of the picture
@@ -919,11 +999,13 @@ solid_draw_item :: proc(s: ^Solid, pass: wgpu.RenderPassEncoder, item: Item, i: 
 }
 
 // Everything added since the last time, into a pass whose depth target is of
-// DEPTH_FORMAT, and forgets it. keep: not yet, a solid_shade comes after.
-solid_draw :: proc(g: ^gpu.Device, s: ^Solid, pass: wgpu.RenderPassEncoder, view_proj: Mat4, keep := false) {
+// DEPTH_FORMAT, and forgets it. keep: not yet, a solid_shade or solid_haze comes
+// after. haze: what is see-through too; not, when solid_haze draws it.
+solid_draw :: proc(g: ^gpu.Device, s: ^Solid, pass: wgpu.RenderPassEncoder, view_proj: Mat4, keep := false, haze := true) {
 	solid_ready(g, s, view_proj)
 	defer if !keep do solid_forget(s)
 	for kind in ([]Solid_Kind{.Opaque, .Two_Sided, .Lines, .Blend}) {
+		if kind == .Blend && !haze do break
 		set := false
 		for item, i in s.items do if item.kind == kind {
 			if !set {
@@ -941,6 +1023,7 @@ solid_forget :: proc(s: ^Solid) {
 	clear(&s.opaque)
 	clear(&s.signs)
 	clear(&s.blend)
+	clear(&s.haze)
 	clear(&s.lines)
 	clear(&s.lamps)
 	clear(&s.items)
@@ -956,6 +1039,7 @@ solid_forget :: proc(s: ^Solid) {
 shapes_destroy :: proc(s: ^Shapes) {
 	delete(s.opaque)
 	delete(s.blend)
+	delete(s.haze)
 	delete(s.lines)
 	delete(s.signs)
 	delete(s.lamps)
@@ -964,7 +1048,7 @@ shapes_destroy :: proc(s: ^Shapes) {
 
 shape_triangle :: proc(s: ^Shapes, a, b, c: [3]f32, colour: [4]u8) {
 	n := linalg.normalize0(linalg.cross(b - a, c - a))
-	to := &s.blend if colour.a < 255 else &s.signs if s.sign else &s.opaque
+	to := (&s.blend if s.sign else &s.haze) if colour.a < 255 else &s.signs if s.sign else &s.opaque
 	append(to, Solid_Vertex{pos = a, normal = n, colour = colour}, Solid_Vertex{pos = b, normal = n, colour = colour}, Solid_Vertex{pos = c, normal = n, colour = colour})
 }
 
