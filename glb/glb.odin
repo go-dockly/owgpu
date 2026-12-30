@@ -11,9 +11,9 @@ package glb
 // stiff and turn on each other: a train, a gun. Characters bend, and are the
 // sandbox's.
 //
-// Of the materials only the base colour is read, its factor and its texture:
-// the look has one sun and no shine. Colours are taken as they are stored, as
-// the splats' are. Skins and morph targets are left at rest.
+// Of the materials the base colour is read, and how rough and how metallic they
+// are, each a factor and a texture. Not their normal maps, nor what glows.
+// Colours are taken as they are stored, as the splats' are. Skins and morph targets are left at rest.
 
 import "core:encoding/base64"
 import "core:fmt"
@@ -43,7 +43,13 @@ Part :: struct {
 Material :: struct {
 	colour: [4]f32, // times the image's, if there is one
 	image:  int,    // into images; -1: none
+	rough:  f32,    // 0 a mirror, 1 dull; times the green of `shine`
+	metal:  f32,    // 0 or 1, and between them where a texel has both; times its blue
+	shine:  int,    // into images; -1: none
 }
+
+// Of a part without a material, or one that says nothing of it.
+DULL :: Material{1, -1, 1, 0, -1}
 
 Image :: struct {
 	w, h:   int,
@@ -76,9 +82,10 @@ load :: proc(path: string, apart := false) -> (m: Model, err: string) {
 	if res = cgltf.validate(data); res != .success do return {}, fmt.tprintf("damaged (%v)", res)
 
 	m.images = make([]Image, len(data.images))
-	used := make([]bool, len(data.images), context.temp_allocator) // as a base colour: nothing else is drawn
+	used := make([]bool, len(data.images), context.temp_allocator) // by something that is read
 	for &mat in data.materials do if mat.has_pbr_metallic_roughness {
-		if t := mat.pbr_metallic_roughness.base_color_texture.texture; t != nil && t.image_ != nil do used[cgltf.image_index(data, t.image_)] = true
+		pbr := &mat.pbr_metallic_roughness
+		for t in ([]^cgltf.texture{pbr.base_color_texture.texture, pbr.metallic_roughness_texture.texture}) do if t != nil && t.image_ != nil do used[cgltf.image_index(data, t.image_)] = true
 	}
 	for &im, i in data.images {
 		if !used[i] do continue
@@ -87,15 +94,24 @@ load :: proc(path: string, apart := false) -> (m: Model, err: string) {
 		if !read do fmt.eprintfln("model %s: image %d cannot be read, drawn without it", path, i)
 	}
 	m.materials = make([]Material, len(data.materials) + 1)
-	m.materials[0] = {1, -1}
+	m.materials[0] = DULL
 	for &mat, i in data.materials {
-		out := Material{1, -1}
+		out := DULL
 		if mat.has_pbr_metallic_roughness {
-			out.colour = mat.pbr_metallic_roughness.base_color_factor
-			if t := mat.pbr_metallic_roughness.base_color_texture.texture; t != nil && t.image_ != nil {
+			image_of :: proc(m: Model, data: ^cgltf.data, t: ^cgltf.texture) -> int {
+				if t == nil || t.image_ == nil do return -1
 				k := int(cgltf.image_index(data, t.image_))
-				if len(m.images[k].texels) > 0 do out.image = k
+				return k if len(m.images[k].texels) > 0 else -1
 			}
+			pbr := &mat.pbr_metallic_roughness
+			out.colour = pbr.base_color_factor
+			out.image = image_of(m, data, pbr.base_color_texture.texture)
+			out.shine = image_of(m, data, pbr.metallic_roughness_texture.texture)
+			out.rough, out.metal = pbr.roughness_factor, pbr.metallic_factor
+			// glTF takes 1 for a factor that is left out, meaning the texture's. With
+			// none to say otherwise that is a colour somebody forgot to say more of,
+			// and not chrome
+			if out.shine < 0 && out.metal == 1 do out.metal = 0
 		}
 		m.materials[i + 1] = out
 	}

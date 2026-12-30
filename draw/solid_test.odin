@@ -114,3 +114,37 @@ mips_of_a_cut_out_keep_its_share_and_colour :: proc(t: ^testing.T) {
 	defer solid_mips_free(glass)
 	testing.expect_value(t, glass[0].texels[0].a, 110)
 }
+
+// Seen without perspective the eye is a way, with it a place, wherever that is.
+@(test)
+the_eye_is_found_in_the_camera :: proc(t: ^testing.T) {
+	at, to := [3]f32{120, 40, -35}, [3]f32{100, 1, -60}
+	view := linalg.matrix4_look_at(at, to, [3]f32{0, 1, 0})
+	flat := matrix[4, 4]f32{
+		0.05, 0, 0, 0,
+		0, 0.08, 0, 0,
+		0, 0, -0.01, 0.1,
+		0, 0, 0, 1,
+	}
+	e := eye_of(flat * view)
+	testing.expect_value(t, e.w, 0)
+	testing.expectf(t, linalg.length(e.xyz - linalg.normalize(at - to)) < 1e-4, "%v, not %v", e.xyz, linalg.normalize(at - to))
+	deep := matrix[4, 4]f32{
+		1.2, 0, 0, 0,
+		0, 1.8, 0, 0,
+		0, 0, -1.001, -0.1,
+		0, 0, -1, 0,
+	}
+	e = eye_of(deep * view)
+	testing.expect_value(t, e.w, 1)
+	testing.expectf(t, linalg.length(e.xyz - at) < 1e-2, "%v, not %v", e.xyz, at)
+}
+
+// How rough is no colour: black and white make a plain half, over odd sides too.
+@(test)
+a_shine_map_is_averaged_plainly :: proc(t: ^testing.T) {
+	texels := [][2]u8{{0, 255}, {255, 255}, {0, 0}, {0, 0}, {255, 0}, {0, 0}}
+	size := shine_halve(texels, {3, 2})
+	testing.expect_value(t, size, [2]u32{1, 1})
+	testing.expect_value(t, texels[0], [2]u8{85, 85})
+}

@@ -79,6 +79,7 @@ Frame_Params :: struct {
 	things: [4]f32, // the part of the map their shadows can reach: from x and y to x and y
 	own:    Mat4,   // Behind's sun
 	own_how: [4]f32, // a texel's width in its u and v, and in the world; its off; 0: there is none, 1: without a map, 2: with
+	eye:    [4]f32, // eye_of
 }
 
 @(private)
@@ -186,6 +187,7 @@ solid_shadow :: proc(g: ^gpu.Device, s: ^Solid, enc: wgpu.CommandEncoder, view_p
 	s.how = {
 		sun = fit.sun, texel = {1 / f32(texels), 1 / f32(texels), fit.texel, 2 if stand_ins else 1},
 		how = {sky.soft, 0, sky.exposure, sky.veil},
+		eye = s.how.eye,
 	}
 	if given do s.how.own, s.how.own_how = own.sun, {1 / f32(max(own.texels, 1)), own.texel, own.off, 2 if own.map_ != nil else 1}
 	from, to: [2]f32 = max(f32), min(f32)
