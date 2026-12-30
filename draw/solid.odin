@@ -33,6 +33,8 @@ struct Frame { // shadow.odin
 	how: vec4<f32>,
 	mark: vec4<f32>,
 	things: vec4<f32>,
+	own: mat4x4<f32>,
+	own_how: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> D: Item;
 @group(0) @binding(1) var<uniform> F: Frame;
@@ -40,6 +42,7 @@ struct Frame { // shadow.odin
 @group(1) @binding(1) var samp: sampler;
 @group(2) @binding(0) var shadows: texture_depth_2d_array;
 @group(2) @binding(1) var nearer: sampler_comparison;
+@group(2) @binding(2) var own_shadows: texture_depth_2d;
 
 struct V {
 	@invariant @builtin(position) pos: vec4<f32>,
@@ -68,8 +71,16 @@ fn vs_main(@location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @locatio
 // Softer, under a veiled sky: looks spread over a disc across the sun's way,
 // each slid along that way onto the surface, or a slope would shade itself.
 const SOFT = 64; // fewer, and a shadow seen close is so many faint ones
+//
+// map 0: the things; 1: what stands behind them, which may have a map of its own
+// (Behind), or throw none.
 fn past(map: i32, at: vec3<f32>, n: vec3<f32>, d: f32) -> f32 {
-	let start = at + n * (0.3 + 2.8 * sqrt(max(1.0 - d * d, 0.0))) * F.texel.z;
+	let given = map == 1 && F.own_how.w > 0.0;
+	if (given && F.own_how.w == 1.0) { return 1.0; }
+	var onto = F.sun;
+	var texel = F.texel.xyz;
+	if (given) { onto = F.own; texel = F.own_how.xxy; }
+	let start = at + n * (0.3 + 2.8 * sqrt(max(1.0 - d * d, 0.0))) * texel.z;
 	var sum = 0.0;
 	if (F.how.x > 0.0) {
 		let turn = transpose(F.sun);
@@ -79,22 +90,24 @@ fn past(map: i32, at: vec3<f32>, n: vec3<f32>, d: f32) -> f32 {
 		for (var i = 0; i < SOFT; i++) {
 			let a = f32(i) * 2.3999632;
 			let off = (right * cos(a) + up * sin(a)) * sqrt((f32(i) + 0.5) / f32(SOFT)) * F.how.x;
-			sum += look(map, (F.sun * vec4<f32>(start + off + way * dot(n, off) / max(d, 0.15), 1.0)).xyz, vec2<f32>(0.0));
+			sum += look(map, given, (onto * vec4<f32>(start + off + way * dot(n, off) / max(d, 0.15), 1.0)).xyz, vec2<f32>(0.0));
 		}
 		return sum / f32(SOFT);
 	}
-	let p = (F.sun * vec4<f32>(start, 1.0)).xyz;
+	let p = (onto * vec4<f32>(start, 1.0)).xyz;
 	for (var y = -1.0; y <= 1.0; y += 1.0) {
 		for (var x = -1.0; x <= 1.0; x += 1.0) {
-			sum += look(map, p, vec2<f32>(x, y) * F.texel.xy);
+			sum += look(map, given, p, vec2<f32>(x, y) * texel.xy);
 		}
 	}
 	return sum / 9.0;
 }
 
-fn look(map: i32, p: vec3<f32>, off: vec2<f32>) -> f32 {
+fn look(map: i32, given: bool, p: vec3<f32>, off: vec2<f32>) -> f32 {
 	if (any(abs(p.xy) > vec2<f32>(1.0)) || p.z > 1.0) { return 1.0; } // the map does not reach there
-	return textureSampleCompareLevel(shadows, nearer, vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5) + off, map, p.z);
+	let uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5) + off;
+	if (given) { return textureSampleCompareLevel(own_shadows, nearer, uv, p.z); }
+	return textureSampleCompareLevel(shadows, nearer, uv, map, p.z);
 }
 
 // Past everything: things, and what stand-ins stand for, if there are any.
@@ -168,8 +181,8 @@ fn fs_stand_in(v: V) -> @location(0) vec4<f32> {
 	}
 	var own = 0.0;
 	// off its own surface as far as that may be uneven, which is as far as things
-	// may be sunk into it
-	if (c > 0.0) { own = past(1, v.at + n * F.mark.w, n, c); }
+	// may be sunk into it; and with a map of its own, off what that shape misses
+	if (c > 0.0) { own = past(1, v.at + n * F.mark.w - D.light.xyz * F.own_how.z, n, c); }
 	if (F.how.y > 0.0) { return vec4<f32>(mix(F.mark.rgb, vec3<f32>(1.0), own), 1.0); }
 	if (own == 0.0) { return vec4<f32>(1.0); }
 	let sun = (1.0 - D.light.w) * falls(c);

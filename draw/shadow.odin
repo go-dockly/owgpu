@@ -40,6 +40,17 @@ Sky :: struct {
 	exposure: f32, // all that is lit comes out times this, as a camera opens up when the sun is low; 0: 1
 }
 
+// What the stand-ins stand for throws its own shadows, if one has them: a map of
+// it as the sun sees it, made by whoever knows its real shape. Without a map it
+// throws none, as under a closed sky.
+Behind :: struct {
+	map_:  wgpu.TextureView, // DEPTH_FORMAT, square; it must stay until the submit
+	sun:   Mat4, // from the world onto it, depth 0 nearest the sun
+	texels: u32, // a side
+	texel: f32,  // how wide one is, in the world
+	off:   f32,  // so far towards the sun the stand-ins look from: they are not its real shape
+}
+
 @(private)
 Hidden :: enum {Two_Sided, Opaque, Stand_In}
 
@@ -48,6 +59,7 @@ Shadow :: struct {
 	view:      wgpu.TextureView,
 	maps:      [2]wgpu.TextureView,
 	texels:    u32,
+	behind:    wgpu.TextureView, // Behind's that is in the group, not owned; nil: none
 	sampler:   wgpu.Sampler, // compares, and mixes four answers
 	bgl:       wgpu.BindGroupLayout,
 	group:     wgpu.BindGroup,
@@ -65,14 +77,17 @@ Frame_Params :: struct {
 	how:   [4]f32, // the sky's soft; 1: the stand-ins' own are marked; its exposure, its veil
 	mark:  [4]f32, // in this colour; how much nearer they count as
 	things: [4]f32, // the part of the map their shadows can reach: from x and y to x and y
+	own:    Mat4,   // Behind's sun
+	own_how: [4]f32, // a texel's width in its u and v, and in the world; its off; 0: there is none, 1: without a map, 2: with
 }
 
 @(private)
 shadow_init :: proc(g: ^gpu.Device, s: ^Solid, attributes: []wgpu.VertexAttribute) -> (ok: bool) {
 	h := &s.shadow
-	entries := [2]wgpu.BindGroupLayoutEntry{
+	entries := [3]wgpu.BindGroupLayoutEntry{
 		{binding = 0, visibility = {.Fragment}, texture = {sampleType = .Depth, viewDimension = ._2DArray}},
 		{binding = 1, visibility = {.Fragment}, sampler = {type = .Comparison}},
+		{binding = 2, visibility = {.Fragment}, texture = {sampleType = .Depth, viewDimension = ._2D}},
 	}
 	h.bgl = wgpu.DeviceCreateBindGroupLayout(g.device, &{label = "shadow", entryCount = len(entries), entries = &entries[0]})
 	h.sampler = wgpu.DeviceCreateSampler(g.device, &{
@@ -100,6 +115,7 @@ shadow_init :: proc(g: ^gpu.Device, s: ^Solid, attributes: []wgpu.VertexAttribut
 		if p == nil do return false
 	}
 	shadow_size(g, h, 1) // something to bind until there is a map
+	shadow_bind(g, h, nil)
 	return true
 }
 
@@ -114,7 +130,16 @@ shadow_size :: proc(g: ^gpu.Device, h: ^Shadow, texels: u32) {
 	})
 	h.view = wgpu.TextureCreateView(h.texture, &{format = DEPTH_FORMAT, dimension = ._2DArray, mipLevelCount = 1, arrayLayerCount = 2})
 	for &m, i in h.maps do m = wgpu.TextureCreateView(h.texture, &{format = DEPTH_FORMAT, dimension = ._2D, mipLevelCount = 1, baseArrayLayer = u32(i), arrayLayerCount = 1})
-	e := [2]wgpu.BindGroupEntry{{binding = 0, textureView = h.view}, {binding = 1, sampler = h.sampler}}
+}
+
+// behind: nil: none, and something else is bound that nothing asks for.
+@(private)
+shadow_bind :: proc(g: ^gpu.Device, h: ^Shadow, behind: wgpu.TextureView) {
+	// a map may be gone and another one be where it was, so its group is made anew
+	if h.group != nil && h.behind == nil && behind == nil do return
+	if h.group != nil do wgpu.BindGroupRelease(h.group)
+	h.behind = behind
+	e := [3]wgpu.BindGroupEntry{{binding = 0, textureView = h.view}, {binding = 1, sampler = h.sampler}, {binding = 2, textureView = behind if behind != nil else h.maps[1]}}
 	h.group = wgpu.DeviceCreateBindGroup(g.device, &{label = "shadow", layout = h.bgl, entryCount = len(e), entries = &e[0]})
 }
 
@@ -130,7 +155,7 @@ shadow_map_free :: proc(h: ^Shadow) {
 		wgpu.TextureDestroy(h.texture)
 		wgpu.TextureRelease(h.texture)
 	}
-	h.group, h.view, h.texture, h.texels = nil, nil, nil, 0
+	h.group, h.view, h.texture, h.texels, h.behind = nil, nil, nil, 0, nil
 }
 
 @(private)
@@ -147,18 +172,22 @@ shadow_destroy :: proc(h: ^Shadow) {
 
 // The shadow map of all that was added since the last solid_draw, for the next
 // one. After the last solid_add and shape, before the scene's pass begins, with
-// the view solid_draw will have.
-solid_shadow :: proc(g: ^gpu.Device, s: ^Solid, enc: wgpu.CommandEncoder, view_proj: Mat4, sun: Light, sky := Sky{}, texels: u32 = SHADOW_TEXELS) {
+// the view solid_draw will have. behind: the stand-ins' own shadows, in place of
+// those of their shapes.
+solid_shadow :: proc(g: ^gpu.Device, s: ^Solid, enc: wgpu.CommandEncoder, view_proj: Mat4, sun: Light, sky := Sky{}, texels: u32 = SHADOW_TEXELS, behind: Maybe(Behind) = nil) {
 	solid_ready(g, s, view_proj)
 	fit, ok := sun_over(s, view_proj, sun.dir, texels, sky.soft)
 	if !ok do return
 	shadow_size(g, &s.shadow, texels)
+	own, given := behind.?
+	shadow_bind(g, &s.shadow, own.map_)
 	stand_ins := false
 	for item in s.items do stand_ins ||= item.kind == .Stand_In
 	s.how = {
 		sun = fit.sun, texel = {1 / f32(texels), 1 / f32(texels), fit.texel, 2 if stand_ins else 1},
 		how = {sky.soft, 0, sky.exposure, sky.veil},
 	}
+	if given do s.how.own, s.how.own_how = own.sun, {1 / f32(max(own.texels, 1)), own.texel, own.off, 2 if own.map_ != nil else 1}
 	from, to: [2]f32 = max(f32), min(f32)
 	for item in s.items do if casts(item) && item.kind != .Stand_In {
 		lo, hi := box_seen(fit.sun, item.lo, item.hi)
@@ -169,7 +198,7 @@ solid_shadow :: proc(g: ^gpu.Device, s: ^Solid, enc: wgpu.CommandEncoder, view_p
 	s.how.things.xy, s.how.things.zw = from - edge, to + edge
 	wgpu.QueueWriteBuffer(g.queue, s.frame, 0, &s.how, size_of(Frame_Params))
 
-	for map_ in 0 ..< (2 if stand_ins else 1) {
+	for map_ in 0 ..< (2 if stand_ins && !given else 1) {
 		pass := wgpu.CommandEncoderBeginRenderPass(enc, &{
 			label = "shadow",
 			depthStencilAttachment = &wgpu.RenderPassDepthStencilAttachment{view = s.shadow.maps[map_], depthLoadOp = .Clear, depthStoreOp = .Store, depthClearValue = 1},
