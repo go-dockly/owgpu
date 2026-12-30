@@ -9,7 +9,7 @@ package draw
 // there for a frame is built as shapes (shape_box and the rest). solid_draw
 // draws what was added since the last one: opaque meshes, shapes, lines, then
 // what is see-through. One solid_draw a submit, as its buffers are written
-// once. shadow.odin lets them throw shadows.
+// once. shadow.odin lets them throw shadows, lamp.odin has fires light them.
 
 import "core:fmt"
 import "core:math"
@@ -19,7 +19,7 @@ import "vendor:wgpu"
 
 import "../gpu"
 
-SOLID_WGSL :: `
+SOLID_WGSL :: LAMP_WGSL + `
 struct Item {
 	mvp: mat4x4<f32>,
 	turn: mat4x4<f32>, // normals: the inverse transpose of the mesh's place
@@ -27,6 +27,7 @@ struct Item {
 	light: vec4<f32>,  // where the sun shines to, and in w the share of light that is everywhere; 1: flat, the colours as they are
 	place: mat4x4<f32>, // the mesh's in the world
 	shine: vec4<f32>,   // how rough and how metallic, times what the map says; how much its normal map's x and y count, 0: there is none
+	lamps: vec4<u32>,   // in x a bit for each lamp that reaches it
 }
 struct Frame { // shadow.odin
 	sun: mat4x4<f32>,
@@ -37,6 +38,7 @@ struct Frame { // shadow.odin
 	own: mat4x4<f32>,
 	own_how: vec4<f32>,
 	eye: vec4<f32>, // where it is looked from; w 0: from far that way
+	lamps: array<Lamp, 32>,
 }
 @group(0) @binding(0) var<uniform> D: Item;
 @group(0) @binding(1) var<uniform> F: Frame;
@@ -45,6 +47,7 @@ struct Frame { // shadow.odin
 @group(2) @binding(0) var shadows: texture_depth_2d_array;
 @group(2) @binding(1) var nearer: sampler_comparison;
 @group(2) @binding(2) var own_shadows: texture_depth_2d;
+@group(2) @binding(3) var lamp_shadows: texture_depth_2d_array;
 @group(3) @binding(0) var shine_map: texture_2d<f32>; // rough, metal
 @group(3) @binding(1) var shine_samp: sampler;
 @group(3) @binding(2) var normal_map: texture_2d<f32>; // x along u, y up the image
@@ -188,19 +191,45 @@ fn sheen(n: vec3<f32>, at: vec3<f32>, colour: vec3<f32>, rough: f32, metal: f32,
 	// on black paint like milk
 	var sum = (bare * (-1.04 * k + r.z) + (1.04 * k + r.w)) * sky * mix(0.5, 1.0, metal);
 
-	// the sun: the share of the surface's tiny facets that throw it at the eye
-	// (GGX). Never a point: it is not one, and a pixel would catch it or not
 	let nl = dot(n, sun);
-	if (nl > 0.0) {
-		let half = normalize(sun + eye);
-		let a = max(rough, 0.18) * max(rough, 0.18);
-		let nh = max(dot(n, half), 0.0);
-		let d = a / (nh * nh * (a * a - 1.0) + 1.0);
-		let see = 0.5 / (nl * sqrt(nv * nv * (1.0 - a * a) + a * a) + nv * sqrt(nl * nl * (1.0 - a * a) + a * a));
-		let f = bare + (1.0 - bare) * pow(1.0 - max(dot(eye, half), 0.0), 5.0);
-		sum += f * (d * d * see * nl * (1.0 - D.light.w) * (1.0 - F.how.w) * light * faces);
-	}
+	if (nl > 0.0) { sum += glint(n, eye, sun, nv, nl, bare, rough) * ((1.0 - D.light.w) * (1.0 - F.how.w) * light * faces); }
 	return sum * gloss;
+}
+
+// The share of a surface's tiny facets that throw a light along its way at the eye
+// (GGX). Never a point: the sun is not one, and a pixel would catch it or not.
+fn glint(n: vec3<f32>, eye: vec3<f32>, way: vec3<f32>, nv: f32, nl: f32, bare: vec3<f32>, rough: f32) -> vec3<f32> {
+	let half = normalize(way + eye);
+	let a = max(rough, 0.18) * max(rough, 0.18);
+	let nh = max(dot(n, half), 0.0);
+	let d = a / (nh * nh * (a * a - 1.0) + 1.0);
+	let see = 0.5 / (nl * sqrt(nv * nv * (1.0 - a * a) + a * a) + nv * sqrt(nl * nl * (1.0 - a * a) + a * a));
+	return (bare + (1.0 - bare) * pow(1.0 - max(dot(eye, half), 0.0), 5.0)) * (d * d * see * nl);
+}
+
+// What the lamps give a place (lamp.odin): onto its colour, and as they shine on it.
+struct Lit {
+	on: vec3<f32>,
+	back: vec3<f32>,
+}
+fn lamps(at: vec3<f32>, n: vec3<f32>, flat_: vec3<f32>, colour: vec3<f32>, rough: f32, metal: f32, shines: bool) -> Lit {
+	var sum = Lit(vec3<f32>(0.0), vec3<f32>(0.0));
+	let eye = normalize(F.eye.xyz - at * F.eye.w);
+	for (var left = D.lamps.x; left != 0u; left &= left - 1u) {
+		let l = F.lamps[firstTrailingBit(left)];
+		let off = l.at.xyz - at;
+		let far = length(off);
+		if (far >= l.at.w || far < 1e-4) { continue; }
+		let to = off / far;
+		let c = dot(n, to);
+		let g = dot(flat_, to);
+		if (c <= 0.0 || g <= 0.0) { continue; }
+		let falls_ = l.light.rgb * (lamp_left(l, far) * lamp_seen(l, at, flat_, to, far, g));
+		sum.on += falls_ * c;
+		if (shines) { sum.back += falls_ * glint(n, eye, to, max(dot(n, eye), 0.01), c, mix(vec3<f32>(0.04), colour, metal), rough); }
+	}
+	sum.back *= 1.0 - smoothstep(0.6, 1.0, rough);
+	return sum;
 }
 
 // pane: it is seen through, and what shines on it hides what is behind.
@@ -239,9 +268,13 @@ fn shade(v: V, front: bool, pane: bool) -> vec4<f32> {
 	let round = D.light.w * (1.0 + 0.7 * (n.y - flat_.y * side));
 	let light = round + (1.0 - D.light.w) * d;
 	let open = select(1.0, F.how.z, D.light.w < 1.0 && F.how.z > 0.0);
-	if (D.light.w == 1.0 || dull) { return vec4<f32>(albedo.rgb * stored(light * open), albedo.a); }
-	let own = pow(max(albedo.rgb, vec3<f32>(0.0)), vec3<f32>(2.2)) * light * (1.0 - 0.5 * kind.y);
-	let back = sheen(n, v.at, clamp(albedo.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), kind.x, kind.y, past_all, faces);
+	if (D.light.w == 1.0 || (dull && D.lamps.x == 0u)) { return vec4<f32>(albedo.rgb * stored(light * open), albedo.a); }
+	let colour = clamp(albedo.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+	var lit = Lit(vec3<f32>(0.0), vec3<f32>(0.0));
+	if (D.lamps.x != 0u) { lit = lamps(v.at, n, flat_ * side, colour, kind.x, kind.y, !dull); }
+	if (dull) { return vec4<f32>(albedo.rgb * pow((light + lit.on) * open, vec3<f32>(1.0 / 2.2)), albedo.a); }
+	let own = pow(max(albedo.rgb, vec3<f32>(0.0)), vec3<f32>(2.2)) * (light + lit.on) * (1.0 - 0.5 * kind.y);
+	let back = sheen(n, v.at, colour, kind.x, kind.y, past_all, faces) + lit.back;
 	var a = albedo.a;
 	var sum = own + back;
 	if (pane) {
@@ -398,6 +431,7 @@ Item_Params :: struct {
 	light: [4]f32,
 	place: matrix[4, 4]f32,
 	shine: [4]f32,
+	lamps: [4]u32, // in x a bit for each of the frame's that reaches it
 }
 
 SOLID_STRIDE :: 256 // WebGPU's largest minUniformBufferOffsetAlignment
@@ -409,6 +443,7 @@ Shapes :: struct {
 	lines:  [dynamic]Solid_Vertex, // pairs
 	signs:  [dynamic]Solid_Vertex, // triangles
 	sign:   bool, // while set, what is opaque goes to the signs: marks, sparks and the like, which are not there, so no light falls on them and they cast no shadow
+	lamps:  [dynamic]Lamp, // lamp.odin
 }
 
 Solid :: struct {
@@ -429,6 +464,7 @@ Solid :: struct {
 	frame:        wgpu.Buffer, // Frame_Params
 	how:          Frame_Params, // what is in it, of a frame with shadows
 	shadow:       Shadow,
+	lamp:         Lamps,
 	ready:        bool, // the items are on the GPU, shapes among them
 	shape_vb:     wgpu.Buffer,
 	shape_bytes:  u64,
@@ -528,6 +564,7 @@ solid_destroy :: proc(s: ^Solid) {
 	gpu.release_buffer(s.uniforms)
 	gpu.release_buffer(s.frame)
 	shadow_destroy(&s.shadow)
+	lamps_destroy(&s.lamp)
 	if s.group != nil do wgpu.BindGroupRelease(s.group)
 	if s.sampler != nil do wgpu.SamplerRelease(s.sampler)
 	for p in s.pipelines do if p != nil do wgpu.RenderPipelineRelease(p)
@@ -827,13 +864,23 @@ solid_ready :: proc(g: ^gpu.Device, s: ^Solid, view_proj: Mat4) {
 		if s.group != nil do wgpu.BindGroupRelease(s.group)
 		s.room = max(len(s.items) * 3 / 2, 64)
 		s.uniforms = wgpu.DeviceCreateBuffer(g.device, &{label = "solid uniforms", usage = {.Uniform, .CopyDst}, size = u64(s.room) * SOLID_STRIDE})
-		e := [2]wgpu.BindGroupEntry{{binding = 0, buffer = s.uniforms, size = size_of(Item_Params)}, {binding = 1, buffer = s.frame, size = size_of(Frame_Params)}}
-		s.group = wgpu.DeviceCreateBindGroup(g.device, &{label = "solid", layout = s.bgl[0], entryCount = len(e), entries = &e[0]})
+		s.group = solid_group(g, s, s.frame, 0)
 	}
-	wgpu.QueueWriteBuffer(g.queue, s.uniforms, 0, raw_data(s.params), uint(len(s.params) * SOLID_STRIDE))
 	s.how = {eye = eye_of(view_proj)}
+	lamps_ready(s, view_proj)
+	wgpu.QueueWriteBuffer(g.queue, s.uniforms, 0, raw_data(s.params), uint(len(s.params) * SOLID_STRIDE))
 	wgpu.QueueWriteBuffer(g.queue, s.frame, 0, &s.how, size_of(Frame_Params)) // no shadows, unless solid_shadow says so next
 }
+
+// The items and what a frame has: s.frame, or as a lamp sees it.
+@(private)
+solid_group :: proc(g: ^gpu.Device, s: ^Solid, frame: wgpu.Buffer, offset: u64) -> wgpu.BindGroup {
+	e := [2]wgpu.BindGroupEntry{{binding = 0, buffer = s.uniforms, size = size_of(Item_Params)}, {binding = 1, buffer = frame, offset = offset, size = size_of(Frame_Params)}}
+	return wgpu.DeviceCreateBindGroup(g.device, &{label = "solid", layout = s.bgl[0], entryCount = len(e), entries = &e[0]})
+}
+
+@(private)
+solid_item_lamps :: proc(s: ^Solid, i: int, mask: u32) {(^Item_Params)(&s.params[i]).lamps.x = mask}
 
 // Where a camera looks from, w 1; or if that is endlessly far, as without
 // perspective, the way there, w 0. It is what falls on the middle of the picture
@@ -856,10 +903,10 @@ eye_of :: proc(view_proj: Mat4) -> [4]f32 {
 	return {f32(p.x), f32(p.y), f32(p.z), 0 if far else 1}
 }
 
-// Item i, with the pipeline that is set.
+// Item i, with the pipeline that is set. frame: solid_group's; nil: the scene's.
 @(private)
-solid_draw_item :: proc(s: ^Solid, pass: wgpu.RenderPassEncoder, item: Item, i: int) {
-	wgpu.RenderPassEncoderSetBindGroup(pass, 0, s.group, {u32(i) * SOLID_STRIDE})
+solid_draw_item :: proc(s: ^Solid, pass: wgpu.RenderPassEncoder, item: Item, i: int, frame: wgpu.BindGroup = nil) {
+	wgpu.RenderPassEncoderSetBindGroup(pass, 0, frame if frame != nil else s.group, {u32(i) * SOLID_STRIDE})
 	wgpu.RenderPassEncoderSetBindGroup(pass, 1, item.texture)
 	wgpu.RenderPassEncoderSetBindGroup(pass, 3, item.shine)
 	wgpu.RenderPassEncoderSetVertexBuffer(pass, 0, item.mesh.vertices, 0, wgpu.WHOLE_SIZE)
@@ -895,6 +942,7 @@ solid_forget :: proc(s: ^Solid) {
 	clear(&s.signs)
 	clear(&s.blend)
 	clear(&s.lines)
+	clear(&s.lamps)
 	clear(&s.items)
 	clear(&s.params)
 	s.sign, s.ready = false, false
@@ -910,6 +958,7 @@ shapes_destroy :: proc(s: ^Shapes) {
 	delete(s.blend)
 	delete(s.lines)
 	delete(s.signs)
+	delete(s.lamps)
 	s^ = {}
 }
 

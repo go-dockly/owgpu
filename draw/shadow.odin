@@ -80,15 +80,17 @@ Frame_Params :: struct {
 	own:    Mat4,   // Behind's sun
 	own_how: [4]f32, // a texel's width in its u and v, and in the world; its off; 0: there is none, 1: without a map, 2: with
 	eye:    [4]f32, // eye_of
+	lamps:  [LAMPS_MOST]Lamp_Params,
 }
 
 @(private)
 shadow_init :: proc(g: ^gpu.Device, s: ^Solid, attributes: []wgpu.VertexAttribute) -> (ok: bool) {
 	h := &s.shadow
-	entries := [3]wgpu.BindGroupLayoutEntry{
+	entries := [4]wgpu.BindGroupLayoutEntry{
 		{binding = 0, visibility = {.Fragment}, texture = {sampleType = .Depth, viewDimension = ._2DArray}},
 		{binding = 1, visibility = {.Fragment}, sampler = {type = .Comparison}},
 		{binding = 2, visibility = {.Fragment}, texture = {sampleType = .Depth, viewDimension = ._2D}},
+		{binding = 3, visibility = {.Fragment}, texture = {sampleType = .Depth, viewDimension = ._2DArray}},
 	}
 	h.bgl = wgpu.DeviceCreateBindGroupLayout(g.device, &{label = "shadow", entryCount = len(entries), entries = &entries[0]})
 	h.sampler = wgpu.DeviceCreateSampler(g.device, &{
@@ -116,7 +118,8 @@ shadow_init :: proc(g: ^gpu.Device, s: ^Solid, attributes: []wgpu.VertexAttribut
 		if p == nil do return false
 	}
 	shadow_size(g, h, 1) // something to bind until there is a map
-	shadow_bind(g, h, nil)
+	lamp_maps(g, &s.lamp, 1)
+	shadow_bind(g, h, &s.lamp, nil)
 	return true
 }
 
@@ -135,12 +138,17 @@ shadow_size :: proc(g: ^gpu.Device, h: ^Shadow, texels: u32) {
 
 // behind: nil: none, and something else is bound that nothing asks for.
 @(private)
-shadow_bind :: proc(g: ^gpu.Device, h: ^Shadow, behind: wgpu.TextureView) {
+shadow_bind :: proc(g: ^gpu.Device, h: ^Shadow, lamps: ^Lamps, behind: wgpu.TextureView) {
+	if lamps.throw > 0 && lamps.texels != LAMP_TEXELS { // the first there are
+		lamp_maps(g, lamps, LAMP_TEXELS)
+		if h.group != nil do wgpu.BindGroupRelease(h.group)
+		h.group = nil
+	}
 	// a map may be gone and another one be where it was, so its group is made anew
 	if h.group != nil && h.behind == nil && behind == nil do return
 	if h.group != nil do wgpu.BindGroupRelease(h.group)
 	h.behind = behind
-	e := [3]wgpu.BindGroupEntry{{binding = 0, textureView = h.view}, {binding = 1, sampler = h.sampler}, {binding = 2, textureView = behind if behind != nil else h.maps[1]}}
+	e := [4]wgpu.BindGroupEntry{{binding = 0, textureView = h.view}, {binding = 1, sampler = h.sampler}, {binding = 2, textureView = behind if behind != nil else h.maps[1]}, {binding = 3, textureView = lamps.view}}
 	h.group = wgpu.DeviceCreateBindGroup(g.device, &{label = "shadow", layout = h.bgl, entryCount = len(e), entries = &e[0]})
 }
 
@@ -178,16 +186,23 @@ shadow_destroy :: proc(h: ^Shadow) {
 solid_shadow :: proc(g: ^gpu.Device, s: ^Solid, enc: wgpu.CommandEncoder, view_proj: Mat4, sun: Light, sky := Sky{}, texels: u32 = SHADOW_TEXELS, behind: Maybe(Behind) = nil) {
 	solid_ready(g, s, view_proj)
 	fit, ok := sun_over(s, view_proj, sun.dir, texels, sky.soft)
-	if !ok do return
+	if !ok {
+		if s.lamp.throw == 0 do return
+		shadow_bind(g, &s.shadow, &s.lamp, nil)
+		lamps_shadow(g, s, enc)
+		wgpu.QueueWriteBuffer(g.queue, s.frame, 0, &s.how, size_of(Frame_Params))
+		return
+	}
 	shadow_size(g, &s.shadow, texels)
 	own, given := behind.?
-	shadow_bind(g, &s.shadow, own.map_)
+	shadow_bind(g, &s.shadow, &s.lamp, own.map_)
+	lamps_shadow(g, s, enc)
 	stand_ins := false
 	for item in s.items do stand_ins ||= item.kind == .Stand_In
 	s.how = {
 		sun = fit.sun, texel = {1 / f32(texels), 1 / f32(texels), fit.texel, 2 if stand_ins else 1},
 		how = {sky.soft, 0, sky.exposure, sky.veil},
-		eye = s.how.eye,
+		eye = s.how.eye, lamps = s.how.lamps,
 	}
 	if given do s.how.own, s.how.own_how = own.sun, {1 / f32(max(own.texels, 1)), own.texel, own.off, 2 if own.map_ != nil else 1}
 	from, to: [2]f32 = max(f32), min(f32)
@@ -435,7 +450,7 @@ box_seen :: proc(m: Mat4, lo, hi: [3]f32) -> (a, b: [3]f32) {
 }
 
 // Not all of it beyond one side of the picture.
-@(private = "file")
+@(private)
 box_in_view :: proc(view_proj: Mat4, lo, hi: [3]f32) -> bool {
 	out := [6]int{}
 	for k in 0 ..< 8 {
