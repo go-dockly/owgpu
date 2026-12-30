@@ -108,7 +108,6 @@ Lamps :: struct {
 	maps:    [LAMPS_THROW * 6]wgpu.TextureView,
 	sides:   wgpu.Buffer, // Frame_Params as each of the maps has it
 	groups:  [LAMPS_THROW * 6]wgpu.BindGroup, // the items, and those
-	items:   wgpu.Buffer, // whose uniforms are in the groups; not owned
 	texels:  u32,
 	many:    int, // in this frame
 	throw:   int, // the first so many of them
@@ -195,13 +194,14 @@ lamp_maps_free :: proc(h: ^Lamps) {
 	h.keeps = {}
 }
 
-@(private = "file")
+// The items' buffer is in them: solid_ready calls it as that is made anew. (A new
+// one can lie where the old one was, so its address does not tell.)
+@(private)
 lamp_groups_free :: proc(h: ^Lamps) {
 	for &b in h.groups {
 		if b != nil do wgpu.BindGroupRelease(b)
 		b = nil
 	}
-	h.items = nil
 }
 
 @(private)
@@ -219,11 +219,7 @@ lamps_shadow :: proc(g: ^gpu.Device, s: ^Solid, enc: wgpu.CommandEncoder) {
 	h := &s.lamp
 	if h.throw == 0 do return
 	if h.sides == nil do h.sides = wgpu.DeviceCreateBuffer(g.device, &{label = "lamp sides", usage = {.Uniform, .CopyDst}, size = LAMP_STRIDE * len(h.maps)})
-	if h.items != s.uniforms {
-		lamp_groups_free(h)
-		h.items = s.uniforms
-		for &b, i in h.groups do b = solid_group(g, s, h.sides, u64(i) * LAMP_STRIDE)
-	}
+	if h.groups[0] == nil do for &b, i in h.groups do b = solid_group(g, s, h.sides, u64(i) * LAMP_STRIDE)
 	// whose maps are there already, then those of the others in the places left
 	scenes: [LAMPS_THROW]u64
 	taken: [LAMPS_THROW]bool

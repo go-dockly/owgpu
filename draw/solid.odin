@@ -939,6 +939,7 @@ solid_ready :: proc(g: ^gpu.Device, s: ^Solid, view_proj: Mat4) {
 	if len(s.items) > s.room {
 		gpu.release_buffer(s.uniforms)
 		if s.group != nil do wgpu.BindGroupRelease(s.group)
+		lamp_groups_free(&s.lamp)
 		s.room = max(len(s.items) * 3 / 2, 64)
 		s.uniforms = wgpu.DeviceCreateBuffer(g.device, &{label = "solid uniforms", usage = {.Uniform, .CopyDst}, size = u64(s.room) * SOLID_STRIDE})
 		s.group = solid_group(g, s, s.frame, 0)
