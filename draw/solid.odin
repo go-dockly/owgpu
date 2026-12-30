@@ -26,7 +26,7 @@ struct Item {
 	tint: vec4<f32>,
 	light: vec4<f32>,  // where the sun shines to, and in w the share of light that is everywhere; 1: flat, the colours as they are
 	place: mat4x4<f32>, // the mesh's in the world
-	shine: vec4<f32>,   // how rough and how metallic, times what the map says
+	shine: vec4<f32>,   // how rough and how metallic, times what the map says; how much its normal map's x and y count, 0: there is none
 }
 struct Frame { // shadow.odin
 	sun: mat4x4<f32>,
@@ -47,6 +47,7 @@ struct Frame { // shadow.odin
 @group(2) @binding(2) var own_shadows: texture_depth_2d;
 @group(3) @binding(0) var shine_map: texture_2d<f32>; // rough, metal
 @group(3) @binding(1) var shine_samp: sampler;
+@group(3) @binding(2) var normal_map: texture_2d<f32>; // x along u, y up the image
 
 struct V {
 	@invariant @builtin(position) pos: vec4<f32>,
@@ -137,13 +138,34 @@ fn counts(c: f32) -> f32 { return select(1.0, smoothstep(0.0, 0.25, c), F.how.w 
 // times what falls on it, so its stored colour times this is the same.
 fn stored(light: f32) -> f32 { return pow(max(light, 0.0), 1.0 / 2.2); }
 
+// The normal that a normal map gives a place whose own is n. No vertex says which
+// way u and v run there: that is seen from how they and the place change from
+// this pixel to the next (Mikkelsen, 2010). Mirrored images, scaled models and
+// back faces come out right by themselves.
+fn bent(n: vec3<f32>, at: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
+	let ax = dpdx(at);
+	let ay = dpdy(at);
+	let ux = dpdx(uv);
+	let uy = dpdy(uv);
+	let raw = textureSample(normal_map, shine_samp, uv).rg;
+	let fx = cross(ay, n);
+	let fy = cross(n, ax);
+	let way = sign(dot(ax, fx));
+	let u = (fx * ux.x + fy * uy.x) * way;
+	let v = (fx * ux.y + fy * uy.y) * way;
+	let size = max(dot(u, u), dot(v, v));
+	let lean = (u * raw.x * D.shine.z - v * raw.y * D.shine.w) * inverseSqrt(max(size, 1e-30));
+	return normalize(lean + n * sqrt(max(1.0 - dot(raw, raw), 0.01)));
+}
+
 // What comes back off the surface itself, not out of its colour: the sun in it,
 // and the sky. light: the sun's here, past its shadows. In real light.
 //
 // The colours are painted to look right with none of it, so the faint sheen a dull
 // surface has is in them. From half dull on it fades, and what is quite dull is as
 // it was before anything shone.
-fn sheen(n: vec3<f32>, at: vec3<f32>, colour: vec3<f32>, rough: f32, metal: f32, light: f32) -> vec3<f32> {
+// faces: how far the surface at large is turned to the sun at all.
+fn sheen(n: vec3<f32>, at: vec3<f32>, colour: vec3<f32>, rough: f32, metal: f32, light: f32, faces: f32) -> vec3<f32> {
 	let eye = normalize(F.eye.xyz - at * F.eye.w);
 	let sun = -D.light.xyz;
 	let nv = max(dot(n, eye), 0.01);
@@ -176,7 +198,7 @@ fn sheen(n: vec3<f32>, at: vec3<f32>, colour: vec3<f32>, rough: f32, metal: f32,
 		let d = a / (nh * nh * (a * a - 1.0) + 1.0);
 		let see = 0.5 / (nl * sqrt(nv * nv * (1.0 - a * a) + a * a) + nv * sqrt(nl * nl * (1.0 - a * a) + a * a));
 		let f = bare + (1.0 - bare) * pow(1.0 - max(dot(eye, half), 0.0), 5.0);
-		sum += f * (d * d * see * nl * (1.0 - D.light.w) * (1.0 - F.how.w) * light);
+		sum += f * (d * d * see * nl * (1.0 - D.light.w) * (1.0 - F.how.w) * light * faces);
 	}
 	return sum * gloss;
 }
@@ -184,21 +206,42 @@ fn sheen(n: vec3<f32>, at: vec3<f32>, colour: vec3<f32>, rough: f32, metal: f32,
 // pane: it is seen through, and what shines on it hides what is behind.
 fn shade(v: V, front: bool, pane: bool) -> vec4<f32> {
 	let albedo = textureSample(image, samp, v.uv) * D.tint * v.colour;
-	let kind = textureSample(shine_map, shine_samp, v.uv).rg * D.shine.xy;
-	var n = v.normal / max(length(v.normal), 1e-20);
-	if (!front) { n = -n; }
-	let c = dot(n, -D.light.xyz);
-	var d = falls(c);
+	var kind = textureSample(shine_map, shine_samp, v.uv).rg * D.shine.xy;
+	let dull = kind.x >= 1.0 && kind.y == 0.0;
+	let side = select(-1.0, 1.0, front);
+	let flat_ = v.normal / max(length(v.normal), 1e-20);
+	var n = flat_ * side;
+	let g = dot(n, -D.light.xyz);
+	var c = g;
+	var faces = 1.0;
+	if (D.shine.z != 0.0) {
+		n = bent(flat_, v.at, v.uv) * side;
+		c = dot(n, -D.light.xyz);
+		// a bolt on the side turned away from the sun does not see it, however it leans
+		faces = mix(smoothstep(0.0, 0.12, g), 1.0, F.how.w);
+	}
+	// what a pixel cannot show of all the ways the surface turns within it makes it
+	// rougher from there, or it would glitter (Tokuyoshi and Kaplanyan, 2019)
+	let nx = dpdx(n);
+	let ny = dpdy(n);
+	let within = min(0.5 * (dot(nx, nx) + dot(ny, ny)), 0.18);
+	kind.x = pow(min(kind.x * kind.x * kind.x * kind.x + within, 1.0), 0.25);
+
+	// shadows go by the surface at large: they know nothing of its bolts
+	var d = falls(c) * faces;
 	var past_all = 1.0;
-	if (c > 0.0 && D.light.w < 1.0) {
-		past_all = mix(1.0, sunlit(v.at, n, c), counts(c));
+	if (g > 0.0 && D.light.w < 1.0) {
+		past_all = mix(1.0, sunlit(v.at, flat_ * side, g), counts(g));
 		d *= past_all;
 	}
-	let light = D.light.w + (1.0 - D.light.w) * d;
+	// in the shade too relief shows, for it is brighter above than below. Only as far
+	// as it leans from the surface at large, which is lit as if it had none
+	let round = D.light.w * (1.0 + 0.7 * (n.y - flat_.y * side));
+	let light = round + (1.0 - D.light.w) * d;
 	let open = select(1.0, F.how.z, D.light.w < 1.0 && F.how.z > 0.0);
-	if (D.light.w == 1.0 || (kind.x >= 1.0 && kind.y == 0.0)) { return vec4<f32>(albedo.rgb * stored(light * open), albedo.a); }
+	if (D.light.w == 1.0 || dull) { return vec4<f32>(albedo.rgb * stored(light * open), albedo.a); }
 	let own = pow(max(albedo.rgb, vec3<f32>(0.0)), vec3<f32>(2.2)) * light * (1.0 - 0.5 * kind.y);
-	let back = sheen(n, v.at, clamp(albedo.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), kind.x, kind.y, past_all);
+	let back = sheen(n, v.at, clamp(albedo.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), kind.x, kind.y, past_all, faces);
 	var a = albedo.a;
 	var sum = own + back;
 	if (pane) {
@@ -322,10 +365,18 @@ FLAT :: Light{{0, -1, 0}, 1} // no shading: the colours as they are
 Shine :: struct {
 	rough: f32, // 0 a mirror, 1 quite dull
 	metal: f32, // 0 or 1
-	map_:  ^Solid_Texture, // solid_shine's, times those; nil: all of it the same
+	bump:  [2]f32, // how much the normal map's x and y count; y less than 0: it goes down the image
+	maps:  ^Solid_Surface, // times those; nil: all of it the same, and even
 }
 
-DULL :: Shine{1, 0, nil}
+DULL :: Shine{1, 0, 0, nil}
+
+// The maps of a material that are no colours, together. Not theirs: they have to
+// stay as long as this.
+Solid_Surface :: struct {
+	group:  wgpu.BindGroup,
+	uneven: bool, // it has a normal map
+}
 
 @(private)
 Item :: struct {
@@ -369,6 +420,9 @@ Solid :: struct {
 	pipelines:    [Solid_Kind]wgpu.RenderPipeline,
 	sampler:      wgpu.Sampler,
 	white:        Solid_Texture,
+	surfaces:     wgpu.BindGroupLayout, // Solid_Surface's
+	even:         Solid_Surface, // of what has none
+	smooth:       wgpu.Sampler, // for those: near by not the texels as they are, or a bolt has steps
 	uniforms:     wgpu.Buffer, // of the items
 	room:         int, // items the uniforms hold
 	group:        wgpu.BindGroup,
@@ -406,7 +460,13 @@ solid_init :: proc(g: ^gpu.Device) -> (s: Solid, ok: bool) {
 		fmt.eprintln("solid: no pipeline for shadows (the error is printed above)")
 		return s, false
 	}
-	layouts := [4]wgpu.BindGroupLayout{s.bgl[0], s.bgl[1], s.shadow.bgl, s.bgl[1]}
+	maps := [3]wgpu.BindGroupLayoutEntry{
+		{binding = 0, visibility = {.Fragment}, texture = {sampleType = .Float, viewDimension = ._2D}},
+		{binding = 1, visibility = {.Fragment}, sampler = {type = .Filtering}},
+		{binding = 2, visibility = {.Fragment}, texture = {sampleType = .Float, viewDimension = ._2D}},
+	}
+	s.surfaces = wgpu.DeviceCreateBindGroupLayout(g.device, &{label = "solid surface", entryCount = len(maps), entries = &maps[0]})
+	layouts := [4]wgpu.BindGroupLayout{s.bgl[0], s.bgl[1], s.shadow.bgl, s.surfaces}
 	s.pl = wgpu.DeviceCreatePipelineLayout(g.device, &{label = "solid", bindGroupLayoutCount = len(layouts), bindGroupLayouts = &layouts[0]})
 	if !shade_init(g, &s, attributes[:]) {
 		fmt.eprintln("solid: no pipeline for stand-ins (the error is printed above)")
@@ -448,6 +508,11 @@ solid_init :: proc(g: ^gpu.Device) -> (s: Solid, ok: bool) {
 		minFilter = .Linear, mipmapFilter = .Linear, lodMaxClamp = 32, maxAnisotropy = 1,
 	})
 	s.white = solid_texture(g, &s, 1, 1, {{255, 255, 255, 255}})
+	s.smooth = wgpu.DeviceCreateSampler(g.device, &{
+		label = "solid surface", addressModeU = .Repeat, addressModeV = .Repeat,
+		magFilter = .Linear, minFilter = .Linear, mipmapFilter = .Linear, lodMaxClamp = 32, maxAnisotropy = 1,
+	})
+	s.even = solid_surface(g, &s, nil, nil)
 	return s, true
 }
 
@@ -455,6 +520,9 @@ solid_destroy :: proc(s: ^Solid) {
 	shapes_destroy(&s.shapes)
 	delete(s.items)
 	delete(s.params)
+	solid_surface_free(&s.even)
+	if s.smooth != nil do wgpu.SamplerRelease(s.smooth)
+	if s.surfaces != nil do wgpu.BindGroupLayoutRelease(s.surfaces)
 	solid_texture_free(&s.white)
 	gpu.release_buffer(s.shape_vb)
 	gpu.release_buffer(s.uniforms)
@@ -566,25 +634,73 @@ solid_mips_free :: proc(mips: []Mip) {
 }
 
 // What a model's map says of its roughness, in green, and of its metal, in blue
-// (glTF's), for a Shine. Those are no colours: from afar their plain averages.
+// (glTF's), for a solid_surface. Those are no colours: from afar their plain averages.
 solid_shine :: proc(g: ^gpu.Device, s: ^Solid, w, h: u32, texels: [][4]u8) -> (t: Solid_Texture) {
 	assert(len(texels) >= int(w * h))
-	levels := u32(1)
-	for k := max(w, h); k > 1; k /= 2 do levels += 1
-	t.texture = wgpu.DeviceCreateTexture(g.device, &{
-		label = "solid shine", usage = {.TextureBinding, .CopyDst}, dimension = ._2D,
-		size = {w, h, 1}, format = .RG8Unorm, mipLevelCount = levels, sampleCount = 1,
-	})
 	now := make([][2]u8, w * h)
 	defer delete(now)
 	for c, i in texels[:w * h] do now[i] = c.gb
+	return two_channels(g, s, "solid shine", .RG8Unorm, w, h, now, shine_halve)
+}
+
+// A normal map, for a solid_surface: red leans along u, green up the image, and
+// blue is what is left of a length of 1, so it is not kept.
+solid_normal :: proc(g: ^gpu.Device, s: ^Solid, w, h: u32, texels: [][4]u8) -> (t: Solid_Texture) {
+	assert(len(texels) >= int(w * h))
+	now := make([][2]i8, w * h)
+	defer delete(now)
+	for c, i in texels[:w * h] do now[i] = {i8(int(c.r) - 128) if c.r > 0 else -127, i8(int(c.g) - 128) if c.g > 0 else -127}
+	return two_channels(g, s, "solid normal", .RG8Snorm, w, h, now, normal_halve)
+}
+
+@(private = "file")
+two_channels :: proc(g: ^gpu.Device, s: ^Solid, label: string, format: wgpu.TextureFormat, w, h: u32, texels: [][2]$T, halve: proc(_: [][2]T, _: [2]u32) -> [2]u32) -> (t: Solid_Texture) {
+	levels := u32(1)
+	for k := max(w, h); k > 1; k /= 2 do levels += 1
+	t.texture = wgpu.DeviceCreateTexture(g.device, &{
+		label = label, usage = {.TextureBinding, .CopyDst}, dimension = ._2D,
+		size = {w, h, 1}, format = format, mipLevelCount = levels, sampleCount = 1,
+	})
 	at := [2]u32{w, h}
 	for level in 0 ..< levels {
-		wgpu.QueueWriteTexture(g.queue, &{texture = t.texture, mipLevel = level}, raw_data(now), uint(at.x * at.y * 2), &{bytesPerRow = at.x * 2, rowsPerImage = at.y}, &{at.x, at.y, 1})
-		at = shine_halve(now, at)
+		wgpu.QueueWriteTexture(g.queue, &{texture = t.texture, mipLevel = level}, raw_data(texels), uint(at.x * at.y * 2), &{bytesPerRow = at.x * 2, rowsPerImage = at.y}, &{at.x, at.y, 1})
+		at = halve(texels, at)
 	}
 	texture_group(g, s, &t)
 	return
+}
+
+// Halved in place: the ways added up, and made 1 long again.
+@(private)
+normal_halve :: proc(texels: [][2]i8, size: [2]u32) -> [2]u32 {
+	to := [2]u32{max(size.x / 2, 1), max(size.y / 2, 1)}
+	for y in 0 ..< to.y do for x in 0 ..< to.x {
+		sum: [3]f32
+		for fy in y * size.y / to.y ..< (y + 1) * size.y / to.y do for fx in x * size.x / to.x ..< (x + 1) * size.x / to.x {
+			n := linalg.array_cast(texels[fy * size.x + fx], f32) / 127
+			sum += {n.x, n.y, math.sqrt(max(1 - n.x * n.x - n.y * n.y, 0))}
+		}
+		n := linalg.normalize0(sum) * 127
+		texels[y * to.x + x] = {i8(math.round(n.x)), i8(math.round(n.y))}
+	}
+	return to
+}
+
+// shine: solid_shine's, normal: solid_normal's; nil or empty: none.
+solid_surface :: proc(g: ^gpu.Device, s: ^Solid, shine, normal: ^Solid_Texture) -> (m: Solid_Surface) {
+	m.uneven = normal != nil && normal.view != nil
+	e := [3]wgpu.BindGroupEntry{
+		{binding = 0, textureView = shine.view if shine != nil && shine.view != nil else s.white.view},
+		{binding = 1, sampler = s.smooth},
+		{binding = 2, textureView = normal.view if m.uneven else s.white.view},
+	}
+	m.group = wgpu.DeviceCreateBindGroup(g.device, &{label = "solid surface", layout = s.surfaces, entryCount = len(e), entries = &e[0]})
+	return
+}
+
+solid_surface_free :: proc(m: ^Solid_Surface) {
+	if m.group != nil do wgpu.BindGroupRelease(m.group)
+	m^ = {}
 }
 
 // Halved in place, each the average of those under it; its new size.
@@ -646,11 +762,13 @@ solid_texture_free :: proc(t: ^Solid_Texture) {
 // nil: none.
 solid_add :: proc(s: ^Solid, m: Solid_Mesh, view_proj, world: Mat4, kind := Solid_Kind.Opaque, light := FLAT, tint := [4]f32{1, 1, 1, 1}, texture: ^Solid_Texture = nil, shine := DULL) {
 	if m.count == 0 do return
-	mapped := shine.map_ != nil && shine.map_.group != nil
+	mapped := shine.maps != nil && shine.maps.group != nil
+	shine := shine
+	if !mapped || !shine.maps.uneven do shine.bump = 0
 	textured := texture != nil && texture.group != nil
 	add_item(s, {
 		kind = kind, mesh = m, texture = texture.group if textured else s.white.group,
-		shine = shine.map_.group if mapped else s.white.group,
+		shine = shine.maps.group if mapped else s.even.group,
 		cut = textured && texture.cut || tint.a < 1,
 	}, view_proj, world, light, tint, shine)
 }
@@ -667,7 +785,7 @@ add_item :: proc(s: ^Solid, item: Item, view_proj, world: Mat4, light: Light, ti
 		tint  = tint,
 		light = {d.x, d.y, d.z, light.ambient},
 		place = world,
-		shine = {shine.rough, shine.metal, 0, 0},
+		shine = {shine.rough, shine.metal, shine.bump.x, shine.bump.y},
 	}
 	slot: [SOLID_STRIDE]u8
 	(^Item_Params)(&slot)^ = params
@@ -694,7 +812,7 @@ solid_ready :: proc(g: ^gpu.Device, s: ^Solid, view_proj: Mat4) {
 			if len(v) == 0 do return
 			wgpu.QueueWriteBuffer(g.queue, s.shape_vb, u64(first^ * size_of(Solid_Vertex)), raw_data(v), uint(len(v) * size_of(Solid_Vertex)))
 			lo, hi := box_round(v)
-			add_item(s, {kind = kind, mesh = {vertices = s.shape_vb, count = u32(len(v)), lo = lo, hi = hi}, texture = s.white.group, shine = s.white.group, first = u32(first^)}, view_proj, 1, light, 1)
+			add_item(s, {kind = kind, mesh = {vertices = s.shape_vb, count = u32(len(v)), lo = lo, hi = hi}, texture = s.white.group, shine = s.even.group, first = u32(first^)}, view_proj, 1, light, 1)
 			first^ += len(v)
 		}
 		part(g, s, .Two_Sided, s.opaque[:], &first, view_proj, s.light)

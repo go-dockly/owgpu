@@ -6,6 +6,7 @@ package glb
 
 import "core:math/linalg"
 import "core:os"
+import "core:strings"
 import "core:testing"
 
 CAR :: #directory + "../testdata/car.glb"
@@ -87,6 +88,34 @@ how_a_surface_shines :: proc(t: ^testing.T) {
 	testing.expect_value(t, m.images[0].texels[0], [4]u8{255, 128, 64, 255})
 	testing.expect_value(t, [3]f32{plain.rough, plain.metal, f32(plain.shine)}, [3]f32{0.75, 0.25, -1})
 	testing.expect_value(t, [3]f32{unsaid.rough, unsaid.metal, f32(unsaid.shine)}, [3]f32{1, 0, -1})
+}
+
+// Green goes up the image, unless the tangents a model brings say otherwise: here
+// a square seen from in front, its image upright, with the third axis up and down.
+@(test)
+which_way_green_leans :: proc(t: ^testing.T) {
+	HEAD :: `{"asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}],
+	"meshes": [{"primitives": [{"attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2, "TANGENT": 3}, "indices": 4, "material": 0}]}],
+	"materials": [{"normalTexture": {"index": 0, "scale": 0.5}}], "textures": [{"source": 0}],
+	"images": [{"uri": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4XmP43+AAAARBAcD1FHggAAAAAElFTkSuQmCC"}],
+	"accessors": [{"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]},
+	{"bufferView": 0, "byteOffset": 48, "componentType": 5126, "count": 4, "type": "VEC3"}, {"bufferView": 0, "byteOffset": 96, "componentType": 5126, "count": 4, "type": "VEC2"},
+	{"bufferView": 0, "byteOffset": 128, "componentType": 5126, "count": 4, "type": "VEC4"}, {"bufferView": 0, "byteOffset": 192, "componentType": 5123, "count": 6, "type": "SCALAR"}],
+	"bufferViews": [{"buffer": 0, "byteLength": 204}], "buffers": [{"byteLength": 204, "uri": "data:application/octet-stream;base64,`
+	UP :: "AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAACAPwAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAAAAAAIA/AAAAAAAAAAAAAIA/AAAAAAAAAAAAAIA/AAAAAAAAAAAAAIA/AAAAAAAAgD8AAIA/AACAPwAAgD8AAAAAAAAAAAAAAAAAAIA/AAAAAAAAAAAAAIA/AACAPwAAAAAAAAAAAACAPwAAgD8AAAAAAAAAAAAAgD8AAIA/AAAAAAAAAAAAAIA/AAABAAIAAAACAAMA"
+	DOWN :: "AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAACAPwAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAAAAAAIA/AAAAAAAAAAAAAIA/AAAAAAAAAAAAAIA/AAAAAAAAAAAAAIA/AAAAAAAAgD8AAIA/AACAPwAAgD8AAAAAAAAAAAAAAAAAAIA/AAAAAAAAAAAAAIC/AACAPwAAAAAAAAAAAACAvwAAgD8AAAAAAAAAAAAAgL8AAIA/AAAAAAAAAAAAAIC/AAABAAIAAAACAAMA"
+	for data, i in ([]string{UP, DOWN}) {
+		path := "glb_test_green.gltf"
+		text := strings.concatenate({HEAD, data, `"}]}`}, context.temp_allocator)
+		_ = os.write_entire_file(path, transmute([]u8)text)
+		defer os.remove(path)
+		m, err := load(path)
+		testing.expect_value(t, err, "")
+		if err != "" do return
+		defer destroy(&m)
+		testing.expect_value(t, m.materials[1].normal, 0)
+		testing.expect_value(t, m.materials[1].bump, [2]f32{0.5, 0.5 if i == 0 else -0.5})
+	}
 }
 
 @(test)

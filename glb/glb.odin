@@ -11,8 +11,8 @@ package glb
 // stiff and turn on each other: a train, a gun. Characters bend, and are the
 // sandbox's.
 //
-// Of the materials the base colour is read, and how rough and how metallic they
-// are, each a factor and a texture. Not their normal maps, nor what glows.
+// Of the materials the base colour is read, how rough and how metallic they are,
+// each a factor and a texture, and their normal maps. Not what glows.
 // Colours are taken as they are stored, as the splats' are. Skins and morph targets are left at rest.
 
 import "core:encoding/base64"
@@ -46,10 +46,12 @@ Material :: struct {
 	rough:  f32,    // 0 a mirror, 1 dull; times the green of `shine`
 	metal:  f32,    // 0 or 1, and between them where a texel has both; times its blue
 	shine:  int,    // into images; -1: none
+	normal: int,    // into images; -1: none. Red leans along u, green up the image, against v
+	bump:   [2]f32, // how much of its red and green counts; the green less than 0 where the model's own tangents say it leans down the image
 }
 
 // Of a part without a material, or one that says nothing of it.
-DULL :: Material{1, -1, 1, 0, -1}
+DULL :: Material{1, -1, 1, 0, -1, -1, 0}
 
 Image :: struct {
 	w, h:   int,
@@ -83,9 +85,9 @@ load :: proc(path: string, apart := false) -> (m: Model, err: string) {
 
 	m.images = make([]Image, len(data.images))
 	used := make([]bool, len(data.images), context.temp_allocator) // by something that is read
-	for &mat in data.materials do if mat.has_pbr_metallic_roughness {
+	for &mat in data.materials {
 		pbr := &mat.pbr_metallic_roughness
-		for t in ([]^cgltf.texture{pbr.base_color_texture.texture, pbr.metallic_roughness_texture.texture}) do if t != nil && t.image_ != nil do used[cgltf.image_index(data, t.image_)] = true
+		for t in ([]^cgltf.texture{pbr.base_color_texture.texture, pbr.metallic_roughness_texture.texture, mat.normal_texture.texture}) do if t != nil && t.image_ != nil do used[cgltf.image_index(data, t.image_)] = true
 	}
 	for &im, i in data.images {
 		if !used[i] do continue
@@ -97,12 +99,13 @@ load :: proc(path: string, apart := false) -> (m: Model, err: string) {
 	m.materials[0] = DULL
 	for &mat, i in data.materials {
 		out := DULL
+		image_of :: proc(m: Model, data: ^cgltf.data, t: ^cgltf.texture) -> int {
+			if t == nil || t.image_ == nil do return -1
+			k := int(cgltf.image_index(data, t.image_))
+			return k if len(m.images[k].texels) > 0 else -1
+		}
+		if out.normal = image_of(m, data, mat.normal_texture.texture); out.normal >= 0 do out.bump = mat.normal_texture.scale
 		if mat.has_pbr_metallic_roughness {
-			image_of :: proc(m: Model, data: ^cgltf.data, t: ^cgltf.texture) -> int {
-				if t == nil || t.image_ == nil do return -1
-				k := int(cgltf.image_index(data, t.image_))
-				return k if len(m.images[k].texels) > 0 else -1
-			}
 			pbr := &mat.pbr_metallic_roughness
 			out.colour = pbr.base_color_factor
 			out.image = image_of(m, data, pbr.base_color_texture.texture)
@@ -130,6 +133,7 @@ load :: proc(path: string, apart := false) -> (m: Model, err: string) {
 			}
 			if p, ok := load_part(&prim, world, material, uv_set); ok {
 				if apart do p.node = ni
+				if mat := &m.materials[material]; mat.bump.y > 0 && green_down(&prim, p) do mat.bump.y = -mat.bump.y
 				append(&parts, p)
 			}
 		}
@@ -220,6 +224,31 @@ load_part :: proc(prim: ^cgltf.primitive, world: matrix[4, 4]f32, material, uv_s
 		for &k, i in p.indices do k = u32(i)
 	}
 	return p, true
+}
+
+// Whether a part's own tangents have its normal map's green lean along v, which
+// goes down the image. glTF means it to go up, but leaves it to the tangents, and
+// not every exporter heeds that. false if it has none.
+@(private)
+green_down :: proc(prim: ^cgltf.primitive, p: Part) -> bool {
+	tangent := cgltf.find_accessor(prim, .tangent, 0)
+	if tangent == nil || int(tangent.count) != len(p.vertices) do return false
+	down := 0
+	step := max(len(p.indices) / 3 / 1000, 1) * 3
+	for i := 0; i + 2 < len(p.indices); i += step {
+		a, b, c := p.vertices[p.indices[i]], p.vertices[p.indices[i + 1]], p.vertices[p.indices[i + 2]]
+		// from in front, u to the right: with w 1 the third axis, N x T, is up there.
+		// And so is v, where the image is not mirrored: its triangles go round the
+		// same way as those of the surface
+		t: [4]f32
+		_ = cgltf.accessor_read_float(tangent, uint(p.indices[i]), raw_data(&t), 4)
+		u, v := b.uv - a.uv, c.uv - a.uv
+		area := u.x * v.y - u.y * v.x
+		face := linalg.dot(linalg.cross(b.pos - a.pos, c.pos - a.pos), a.normal)
+		if area == 0 || face == 0 || t.w == 0 do continue
+		down += 1 if (area > 0) == (face > 0) == (t.w > 0) else -1
+	}
+	return down > 0
 }
 
 // From inside the file, a data: address or a file beside it.

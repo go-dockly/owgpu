@@ -148,3 +148,15 @@ a_shine_map_is_averaged_plainly :: proc(t: ^testing.T) {
 	testing.expect_value(t, size, [2]u32{1, 1})
 	testing.expect_value(t, texels[0], [2]u8{85, 85})
 }
+
+// Two that lean against each other are even from afar; two that lean the same way
+// still lean, as far.
+@(test)
+a_normal_map_from_afar :: proc(t: ^testing.T) {
+	texels := [][2]i8{{60, 0}, {-60, 0}, {60, 0}, {-60, 0}}
+	testing.expect_value(t, normal_halve(texels, {2, 2}), [2]u32{1, 1})
+	testing.expect_value(t, texels[0], [2]i8{0, 0})
+	texels = {{40, -30}, {40, -30}}
+	testing.expect_value(t, normal_halve(texels, {2, 1}), [2]u32{1, 1})
+	testing.expect_value(t, texels[0], [2]i8{40, -30})
+}
