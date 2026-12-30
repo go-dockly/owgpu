@@ -21,7 +21,7 @@ depth_ensure :: proc(g: ^gpu.Device, d: ^Depth, w, h: u32) {
 	d.w, d.h = w, h
 	d.texture = wgpu.DeviceCreateTexture(g.device, &{
 		label = "depth",
-		usage = {.RenderAttachment},
+		usage = {.RenderAttachment, .TextureBinding},
 		dimension = ._2D,
 		size = {d.w, d.h, 1},
 		format = DEPTH_FORMAT,
