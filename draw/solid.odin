@@ -24,7 +24,7 @@ struct Item {
 	mvp: mat4x4<f32>,
 	turn: mat4x4<f32>, // normals: the inverse transpose of the mesh's place
 	tint: vec4<f32>,
-	light: vec4<f32>,  // where the sun shines to, and in w the share of light that is everywhere; 1: flat
+	light: vec4<f32>,  // where the sun shines to, and in w the share of light that is everywhere; 1: flat, the colours as they are
 	place: mat4x4<f32>, // the mesh's in the world
 }
 struct Frame { // shadow.odin
@@ -114,6 +114,12 @@ fn falls(c: f32) -> f32 { return mix(max(c, 0.0), 0.5 + 0.5 * c, F.how.w); }
 // away from its middle, for the rest of it comes in from the side.
 fn counts(c: f32) -> f32 { return select(1.0, smoothstep(0.0, 0.25, c), F.how.w > 0.0); }
 
+// So much light, as a colour that is stored says it. Those are for the eye, which
+// tells dark from less dark better than bright from brighter: half the light is
+// not half the number but 0.73 of it. What a surface sends back is its own light
+// times what falls on it, so its stored colour times this is the same.
+fn stored(light: f32) -> f32 { return pow(max(light, 0.0), 1.0 / 2.2); }
+
 fn shade(v: V, front: bool) -> vec4<f32> {
 	let albedo = textureSample(image, samp, v.uv) * D.tint * v.colour;
 	var n = v.normal / max(length(v.normal), 1e-20);
@@ -123,7 +129,7 @@ fn shade(v: V, front: bool) -> vec4<f32> {
 	if (c > 0.0 && D.light.w < 1.0) { d *= mix(1.0, sunlit(v.at, n, c), counts(c)); }
 	var light = D.light.w + (1.0 - D.light.w) * d;
 	if (D.light.w < 1.0 && F.how.z > 0.0) { light *= F.how.z; }
-	return vec4<f32>(albedo.rgb * light, albedo.a);
+	return vec4<f32>(albedo.rgb * stored(light), albedo.a);
 }
 
 @fragment
@@ -168,7 +174,7 @@ fn fs_stand_in(v: V) -> @location(0) vec4<f32> {
 	if (own == 0.0) { return vec4<f32>(1.0); }
 	let sun = (1.0 - D.light.w) * falls(c);
 	let both = min(own, past(0, v.at, n, c));
-	return vec4<f32>(vec3<f32>((D.light.w + sun * mix(1.0, both, counts(c))) / (D.light.w + sun * mix(1.0, own, counts(c)))), 1.0);
+	return vec4<f32>(vec3<f32>(stored((D.light.w + sun * mix(1.0, both, counts(c))) / (D.light.w + sun * mix(1.0, own, counts(c))))), 1.0);
 }
 
 // in the way of that, and not drawn
@@ -227,7 +233,8 @@ Solid_Texture :: struct {
 }
 
 // The sun: where it shines to (any length), and the share of light that comes
-// from everywhere.
+// from everywhere. Of light, not of what is stored: in the shade a colour is
+// ambient^(1/2.2) of itself.
 Light :: struct {
 	dir:     [3]f32,
 	ambient: f32,
