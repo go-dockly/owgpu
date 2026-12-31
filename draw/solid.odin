@@ -492,6 +492,7 @@ Item :: struct {
 	lit:     bool,   // not FLAT
 	haze:    bool,   // HAZE
 	lo, hi:  [3]f32, // the box round it, in the world
+	seen:    bool,   // that is in the picture, some of it
 }
 
 @(private = "file")
@@ -670,6 +671,33 @@ box_round :: proc(vertices: []Solid_Vertex) -> (lo, hi: [3]f32) {
 	lo, hi = max(f32), min(f32)
 	for v in vertices do lo, hi = linalg.min(lo, v.pos), linalg.max(hi, v.pos)
 	return
+}
+
+// Triangles as meshes of so large a square each, seen from above: of a wide one all
+// is drawn wherever one looks, and lit by every lamp that reaches some of it.
+// solid_mesh_free each; the list is allocated.
+solid_pieces :: proc(g: ^gpu.Device, vertices: []Solid_Vertex, side: f32, allocator := context.allocator) -> []Solid_Mesh {
+	at: map[[2]i32]int
+	defer delete(at)
+	parts: [dynamic][dynamic]Solid_Vertex
+	defer {
+		for p in parts do delete(p)
+		delete(parts)
+	}
+	for k := 0; k + 2 < len(vertices); k += 3 {
+		c := (vertices[k].pos + vertices[k + 1].pos + vertices[k + 2].pos) / 3
+		key := [2]i32{i32(math.floor(c.x / side)), i32(math.floor(c.z / side))}
+		which, has := at[key]
+		if !has {
+			which = len(parts)
+			at[key] = which
+			append(&parts, [dynamic]Solid_Vertex{})
+		}
+		append(&parts[which], ..vertices[k:k + 3])
+	}
+	out := make([]Solid_Mesh, len(parts), allocator)
+	for p, i in parts do out[i] = solid_mesh(g, p[:])
+	return out
 }
 
 solid_mesh_free :: proc(m: ^Solid_Mesh) {
@@ -890,6 +918,7 @@ add_item :: proc(s: ^Solid, item: Item, view_proj, world: Mat4, light: Light, ti
 	item.lit = light.ambient < 1
 	item.haze = light == HAZE
 	item.lo, item.hi = box_seen(world, item.mesh.lo, item.mesh.hi)
+	item.seen = box_in_view(view_proj, item.lo, item.hi)
 	d := linalg.normalize0(light.dir)
 	params := Item_Params{
 		mvp   = view_proj * world,
@@ -966,7 +995,6 @@ solid_item_place :: proc(s: ^Solid, i: int) -> Mat4 {return (^Item_Params)(&s.pa
 // Where a camera looks from, w 1; or if that is endlessly far, as without
 // perspective, the way there, w 0. It is what falls on the middle of the picture
 // and has no depth, whatever that is multiplied with.
-@(private)
 eye_of :: proc(view_proj: Mat4) -> [4]f32 {
 	row :: proc(m: Mat4, r: int) -> [4]f64 {return {f64(m[r, 0]), f64(m[r, 1]), f64(m[r, 2]), f64(m[r, 3])}}
 	x, y, w := row(view_proj, 0), row(view_proj, 1), row(view_proj, 3)
@@ -1008,7 +1036,7 @@ solid_draw :: proc(g: ^gpu.Device, s: ^Solid, pass: wgpu.RenderPassEncoder, view
 	for kind in ([]Solid_Kind{.Opaque, .Two_Sided, .Lines, .Blend}) {
 		if kind == .Blend && !haze do break
 		set := false
-		for item, i in s.items do if item.kind == kind {
+		for item, i in s.items do if item.kind == kind && item.seen {
 			if !set {
 				wgpu.RenderPassEncoderSetPipeline(pass, s.pipelines[kind])
 				wgpu.RenderPassEncoderSetBindGroup(pass, 2, s.shadow.group)

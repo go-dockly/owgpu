@@ -281,7 +281,7 @@ solid_shade :: proc(g: ^gpu.Device, s: ^Solid, enc: wgpu.CommandEncoder, colour,
 	// shadow behind that is not seen
 	hide(s, pass)
 	wgpu.RenderPassEncoderSetPipeline(pass, s.shadow.stand_in)
-	for item, i in s.items do if item.kind == .Stand_In do solid_draw_item(s, pass, item, i)
+	for item, i in s.items do if item.kind == .Stand_In && item.seen do solid_draw_item(s, pass, item, i)
 	wgpu.RenderPassEncoderEnd(pass)
 	wgpu.RenderPassEncoderRelease(pass)
 }
@@ -316,7 +316,7 @@ hide :: proc(s: ^Solid, pass: wgpu.RenderPassEncoder) {
 	for p, which in s.shadow.hidden {
 		KIND := [Hidden]Solid_Kind{.Two_Sided = .Two_Sided, .Opaque = .Opaque, .Stand_In = .Stand_In}
 		wgpu.RenderPassEncoderSetPipeline(pass, p)
-		for item, i in s.items do if item.kind == KIND[which] do solid_draw_item(s, pass, item, i)
+		for item, i in s.items do if item.kind == KIND[which] && item.seen do solid_draw_item(s, pass, item, i)
 	}
 }
 
@@ -338,7 +338,7 @@ solid_light :: proc(g: ^gpu.Device, s: ^Solid, enc: wgpu.CommandEncoder, light, 
 		depthStencilAttachment = &wgpu.RenderPassDepthStencilAttachment{view = depth, depthLoadOp = .Clear, depthStoreOp = .Discard, depthClearValue = 1},
 	})
 	set := false
-	for item, i in s.items do if item.kind == .Stand_In {
+	for item, i in s.items do if item.kind == .Stand_In && item.seen {
 		if !set {
 			wgpu.RenderPassEncoderSetPipeline(pass, s.shadow.light)
 			wgpu.RenderPassEncoderSetBindGroup(pass, 2, s.shadow.group)
