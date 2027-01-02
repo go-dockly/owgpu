@@ -8,7 +8,7 @@ What our Odin programs on WebGPU (`vendor:wgpu`) have in common: a device, a win
 | `window/` | a GLFW window, its keyboard and mouse, its frames; a hidden one for pictures and checks |
 | `glb/` | `.glb` models as triangles, without a GPU: in one piece, or `apart`, with their nodes and the clips that move them |
 | `imgui/` | Dear ImGui on `window/` and `draw/mesh.odin`: `window.odin` begins with how. Its bindings are `imgui/lib/`; `imgui/build.sh` builds the library they want, once |
-| `draw/` | lit meshes, how they shine (rough, metal) and their normal maps, their textures averaged from afar, what glows by itself, and flat shapes with depth (`solid.odin`), the sun's shadows on them and on a capture they stand in, by night too (`shadow.odin`), lamps, fires and flashes that light what is round them, with shadows (`lamp.odin`), lines, rectangles and text in points (`canvas.odin`), a UI toolkit's triangles (`mesh.odin`), render targets, cameras |
+| `draw/` | lit meshes, how they shine (rough, metal), the pale edge of wool and their normal maps, their textures averaged from afar, what glows by itself, and flat shapes with depth (`solid.odin`), the sun's shadows on them and on a capture they stand in, by night too (`shadow.odin`), lamps, fires and flashes that light what is round them, with shadows (`lamp.odin`), less light where things come close to one another (`contact.odin`), lines, rectangles and text in points (`canvas.odin`), a UI toolkit's triangles (`mesh.odin`), render targets, one of them for smooth edges (`target.odin`), cameras |
 
 Used by [osplat](https://github.com/go-dockly/osplat) (`gpu/`, `draw/mesh.odin`), [commandos](https://github.com/go-dockly/commandos), [sandtable](https://github.com/go-dockly/sandtable) and [sandbox](https://github.com/go-dockly/sandbox).
 
@@ -23,6 +23,15 @@ dev/
 ```
 
 `window/window.odin` begins with the loop a program needs.
+
+Four things are off until a program asks for them, and without them every picture is as it was:
+
+| What | How |
+|---|---|
+| smooth edges, four places a pixel | `solid_init(g, SMOOTH_SAMPLES)`, and the scene's pass into a `Smooth` (`draw/target.odin`). Whatever else draws into that pass needs as many |
+| shade where things touch | `solid_contact` after `solid_shadow` (`draw/contact.odin`). It draws the things once more. Stand-ins neither give nor take any |
+| textures smooth near by and sharp aslant | `solid_texture(.., smooth = true)`, for each that wants it |
+| the pale edge of wool | `solid_surface(.., fuzz = {0.18, 0.2, 0.18})`, for a material |
 
 ## Toolchain
 

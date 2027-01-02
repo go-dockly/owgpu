@@ -65,6 +65,7 @@ Shadow :: struct {
 	maps:      [2]wgpu.TextureView,
 	texels:    u32,
 	behind:    wgpu.TextureView, // Behind's that is in the group, not owned; nil: none
+	contact:   wgpu.TextureView, // contact.odin's, not owned
 	sampler:   wgpu.Sampler, // compares, and mixes four answers
 	bgl:       wgpu.BindGroupLayout,
 	group:     wgpu.BindGroup,
@@ -87,17 +88,20 @@ Frame_Params :: struct {
 	own_how: [4]f32, // a texel's width in its u and v, and in the world; its off; 0: there is none, 1: without a map, 2: with
 	eye:    [4]f32, // eye_of
 	dim:    [4]f32, // the sky's; the lamps' exposure
+	contact: [4]f32, // solid_contact's: looks a pixel, 0: there is none; the part of their picture that the scene's is
+	way:    [4]f32, // contact_way
 	lamps:  [LAMPS_MOST]Lamp_Params,
 }
 
 @(private)
 shadow_init :: proc(g: ^gpu.Device, s: ^Solid, attributes: []wgpu.VertexAttribute) -> (ok: bool) {
 	h := &s.shadow
-	entries := [4]wgpu.BindGroupLayoutEntry{
+	entries := [5]wgpu.BindGroupLayoutEntry{
 		{binding = 0, visibility = {.Fragment}, texture = {sampleType = .Depth, viewDimension = ._2DArray}},
 		{binding = 1, visibility = {.Fragment}, sampler = {type = .Comparison}},
 		{binding = 2, visibility = {.Fragment}, texture = {sampleType = .Depth, viewDimension = ._2D}},
 		{binding = 3, visibility = {.Fragment}, texture = {sampleType = .Depth, viewDimension = ._2DArray}},
+		{binding = 4, visibility = {.Fragment}, texture = {sampleType = .UnfilterableFloat, viewDimension = ._2D}},
 	}
 	h.bgl = wgpu.DeviceCreateBindGroupLayout(g.device, &{label = "shadow", entryCount = len(entries), entries = &entries[0]})
 	h.sampler = wgpu.DeviceCreateSampler(g.device, &{
@@ -126,6 +130,7 @@ shadow_init :: proc(g: ^gpu.Device, s: ^Solid, attributes: []wgpu.VertexAttribut
 	}
 	shadow_size(g, h, 1) // something to bind until there is a map
 	lamp_maps(g, &s.lamp, 1)
+	h.contact = s.contact.none_view
 	shadow_bind(g, h, &s.lamp, nil)
 	return true
 }
@@ -155,8 +160,20 @@ shadow_bind :: proc(g: ^gpu.Device, h: ^Shadow, lamps: ^Lamps, behind: wgpu.Text
 	if h.group != nil && h.behind == nil && behind == nil do return
 	if h.group != nil do wgpu.BindGroupRelease(h.group)
 	h.behind = behind
-	e := [4]wgpu.BindGroupEntry{{binding = 0, textureView = h.view}, {binding = 1, sampler = h.sampler}, {binding = 2, textureView = behind if behind != nil else h.maps[1]}, {binding = 3, textureView = lamps.view}}
+	e := [5]wgpu.BindGroupEntry{
+		{binding = 0, textureView = h.view}, {binding = 1, sampler = h.sampler}, {binding = 2, textureView = behind if behind != nil else h.maps[1]},
+		{binding = 3, textureView = lamps.view}, {binding = 4, textureView = h.contact},
+	}
 	h.group = wgpu.DeviceCreateBindGroup(g.device, &{label = "shadow", layout = h.bgl, entryCount = len(e), entries = &e[0]})
+}
+
+// Another picture of contacts from now on, with all else as it is.
+@(private)
+shadow_contact :: proc(g: ^gpu.Device, h: ^Shadow, lamps: ^Lamps, contact: wgpu.TextureView) {
+	h.contact = contact
+	if h.group != nil do wgpu.BindGroupRelease(h.group)
+	h.group = nil
+	shadow_bind(g, h, lamps, h.behind)
 }
 
 @(private = "file")
@@ -213,7 +230,7 @@ solid_shadow :: proc(g: ^gpu.Device, s: ^Solid, enc: wgpu.CommandEncoder, view_p
 	s.how = {
 		sun = fit.sun, texel = {1 / f32(texels), 1 / f32(texels), fit.texel, 2 if stand_ins else 1},
 		how = {sky.soft, 0, sky.exposure, sky.veil},
-		eye = s.how.eye, dim = s.how.dim, lamps = s.how.lamps,
+		eye = s.how.eye, dim = s.how.dim, contact = s.how.contact, way = s.how.way, lamps = s.how.lamps,
 	}
 	if given do s.how.own, s.how.own_how = own.sun, {1 / f32(max(own.texels, 1)), own.texel, own.off, 2 if own.map_ != nil else 1}
 	from, to: [2]f32 = max(f32), min(f32)
@@ -304,7 +321,7 @@ solid_haze :: proc(g: ^gpu.Device, s: ^Solid, enc: wgpu.CommandEncoder, colour, 
 	})
 	wgpu.RenderPassEncoderSetBindGroup(pass, 2, s.shadow.group)
 	hide(s, pass)
-	wgpu.RenderPassEncoderSetPipeline(pass, s.pipelines[.Blend])
+	wgpu.RenderPassEncoderSetPipeline(pass, s.over)
 	for item, i in s.items do if item.kind == .Blend do solid_draw_item(s, pass, item, i)
 	wgpu.RenderPassEncoderEnd(pass)
 	wgpu.RenderPassEncoderRelease(pass)

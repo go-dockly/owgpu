@@ -9,7 +9,8 @@ package draw
 // there for a frame is built as shapes (shape_box and the rest). solid_draw
 // draws what was added since the last one: opaque meshes, shapes, lines, then
 // what is see-through. One solid_draw a submit, as its buffers are written
-// once. shadow.odin lets them throw shadows, lamp.odin has fires light them.
+// once. shadow.odin lets them throw shadows, lamp.odin has fires light them,
+// contact.odin takes light away where they come close to one another.
 
 import "core:fmt"
 import "core:math"
@@ -22,7 +23,7 @@ import "../gpu"
 SOLID_WGSL :: LAMP_WGSL + `
 struct Item {
 	mvp: mat4x4<f32>,
-	turn: mat4x4<f32>, // normals: the inverse transpose of the mesh's place; in the fourth column, which that has no use for, how it glows by itself
+	turn: mat4x4<f32>, // normals: the inverse transpose of the mesh's place; in the fourth row, which that has no use for, how it glows by itself, and in the fourth column its fuzz
 	tint: vec4<f32>,
 	light: vec4<f32>,  // where the sun shines to, and in w the share of light that is everywhere; 1: flat, the colours as they are
 	place: mat4x4<f32>, // the mesh's in the world
@@ -39,6 +40,8 @@ struct Frame { // shadow.odin
 	own_how: vec4<f32>,
 	eye: vec4<f32>, // where it is looked from; w 0: from far that way
 	dim: vec4<f32>, // what the night leaves of the sun's and the sky's light; and times what the lamps' comes out
+	contact: vec4<f32>, // contact.odin: looks a pixel, 0: there is none
+	way: vec4<f32>,     // how far off a place is: times that
 	lamps: array<Lamp, 128>,
 }
 @group(0) @binding(0) var<uniform> D: Item;
@@ -49,6 +52,7 @@ struct Frame { // shadow.odin
 @group(2) @binding(1) var nearer: sampler_comparison;
 @group(2) @binding(2) var own_shadows: texture_depth_2d;
 @group(2) @binding(3) var lamp_shadows: texture_depth_2d_array;
+@group(2) @binding(4) var contacts: texture_2d<f32>; // the share of light that is left, and how far off
 @group(3) @binding(0) var shine_map: texture_2d<f32>; // rough, metal
 @group(3) @binding(1) var shine_samp: sampler;
 @group(3) @binding(2) var normal_map: texture_2d<f32>; // x along u, y up the image
@@ -164,14 +168,49 @@ fn bent(n: vec3<f32>, at: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
 	return normalize(lean + n * sqrt(max(1.0 - dot(raw, raw), 0.01)));
 }
 
+// The share of the light from everywhere that other things leave a place
+// (contact.odin), at so many pixels into the picture. Of the four looks round it the
+// ones that are as far off as the place count most, or a man would have the wall's
+// behind him round his edges.
+fn left_by_things(px: vec2<f32>, at: vec3<f32>) -> f32 {
+	if (F.contact.x == 0.0) { return 1.0; }
+	let p = px * F.contact.x - 0.5;
+	let first = vec2<i32>(floor(p));
+	let part = p - floor(p);
+	let most = vec2<i32>(textureDimensions(contacts)) - 1;
+	let off = dot(F.way.xyz, at) + F.way.w;
+	var sum = vec2<f32>(0.0);
+	for (var i = 0; i < 4; i++) {
+		let k = vec2<i32>(i & 1, i >> 1);
+		let there = textureLoad(contacts, clamp(first + k, vec2<i32>(0), most), 0).xy;
+		let side = mix(1.0 - part, part, vec2<f32>(k));
+		let w = (side.x * side.y + 0.01) / (0.01 + abs(there.y - off));
+		sum += vec2<f32>(there.x * w, w);
+	}
+	return sum.x / sum.y;
+}
+
+// The hairs that stand on wool and felt catch light where one looks along the
+// cloth: a pale edge all round, the brighter the more light falls there. round_:
+// the light from everywhere, sun: the sun's, past its shadows. turns: how much the
+// surface turns within the pixel, 0 to 1. Where that is a lot, the edge is thinner
+// than a pixel: a man far off would have it on every fold.
+fn fuzzy(n: vec3<f32>, at: vec3<f32>, fuzz: vec3<f32>, rough: f32, round_: f32, sun: f32, turns: f32) -> vec3<f32> {
+	let eye = normalize(F.eye.xyz - at * F.eye.w);
+	let along = 1.0 - clamp(dot(n, eye), 0.0, 1.0);
+	// what shines has none: buttons, braid and leather in the same picture
+	return fuzz * (along * along * along * (round_ + sun) * smoothstep(0.6, 0.95, rough) * (1.0 - turns) * (1.0 - turns));
+}
+
 // What comes back off the surface itself, not out of its colour: the sun in it,
 // and the sky. light: the sun's here, past its shadows. In real light.
 //
 // The colours are painted to look right with none of it, so the faint sheen a dull
 // surface has is in them. From half dull on it fades, and what is quite dull is as
 // it was before anything shone.
-// faces: how far the surface at large is turned to the sun at all.
-fn sheen(n: vec3<f32>, at: vec3<f32>, colour: vec3<f32>, rough: f32, metal: f32, light: f32, faces: f32) -> vec3<f32> {
+// faces: how far the surface at large is turned to the sun at all. left_: what
+// other things leave of the sky.
+fn sheen(n: vec3<f32>, at: vec3<f32>, colour: vec3<f32>, rough: f32, metal: f32, light: f32, faces: f32, left_: f32) -> vec3<f32> {
 	let eye = normalize(F.eye.xyz - at * F.eye.w);
 	let sun = -D.light.xyz;
 	let nv = max(dot(n, eye), 0.01);
@@ -193,6 +232,7 @@ fn sheen(n: vec3<f32>, at: vec3<f32>, colour: vec3<f32>, rough: f32, metal: f32,
 	// on paint and glass only some of it: a sky that is all one grey, as here, lies
 	// on black paint like milk
 	var sum = (bare * (-1.04 * k + r.z) + (1.04 * k + r.w)) * sky * mix(0.5, 1.0, metal);
+	if (left_ < 1.0) { sum *= left_; }
 
 	let nl = dot(n, sun);
 	if (nl > 0.0) { sum += glint(n, eye, sun, nv, nl, bare, rough) * ((1.0 - D.light.w) * (1.0 - F.how.w) * light * faces); }
@@ -280,6 +320,8 @@ fn shade(v: V, front: bool, pane: bool) -> vec4<f32> {
 	let nx = dpdx(n);
 	let ny = dpdy(n);
 	let within = min(0.5 * (dot(nx, nx) + dot(ny, ny)), 0.18);
+	let wool = kind.x;
+	let turns = min(sqrt(within / 0.02), 1.0);
 	kind.x = pow(min(kind.x * kind.x * kind.x * kind.x + within, 1.0), 0.25);
 
 	// shadows go by the surface at large: they know nothing of its bolts
@@ -291,23 +333,32 @@ fn shade(v: V, front: bool, pane: bool) -> vec4<f32> {
 	}
 	// in the shade too relief shows, for it is brighter above than below. Only as far
 	// as it leans from the surface at large, which is lit as if it had none
-	let round = D.light.w * (1.0 + 0.7 * (n.y - flat_.y * side));
+	var round = D.light.w * (1.0 + 0.7 * (n.y - flat_.y * side));
+	var left_ = 1.0;
+	if (F.contact.x > 0.0 && !pane) { // and where other things are close there is less of it
+		left_ = left_by_things(v.pos.xy, v.at);
+		round *= left_;
+		d *= mix(1.0, left_, F.how.w); // a veiled sun's comes from all over the sky too
+	}
 	let light = round + (1.0 - D.light.w) * d;
 	let open = select(1.0, F.how.z, F.how.z > 0.0);
 	let lamps_there = any(D.lamps != vec4<u32>(0u));
 	var glow = vec3<f32>(D.turn[0].w, D.turn[1].w, D.turn[2].w);
 	let glows = any(glow > vec3<f32>(0.0));
-	if (dull && !lamps_there && !glows && all(F.dim.rgb == vec3<f32>(1.0))) { return vec4<f32>(albedo.rgb * stored(light * open), albedo.a); }
+	let fuzz = D.turn[3].xyz;
+	let fuzzes = any(fuzz > vec3<f32>(0.0));
+	if (dull && !lamps_there && !glows && !fuzzes && all(F.dim.rgb == vec3<f32>(1.0))) { return vec4<f32>(albedo.rgb * stored(light * open), albedo.a); }
 	if (glows) { glow *= pow(textureSample(glow_map, shine_samp, v.uv).rgb, vec3<f32>(2.2)); }
 	let day = open * F.dim.rgb;
 	let colour = clamp(albedo.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
 	var lit = Lit(vec3<f32>(0.0), vec3<f32>(0.0));
 	if (lamps_there) { lit = lamps(v.at, n, flat_ * side, colour, kind.x, kind.y, !dull); }
 	let on = light * day + lit.on * F.dim.w;
-	if (dull && !glows) { return vec4<f32>(albedo.rgb * stored3(on), albedo.a); }
+	if (dull && !glows && !fuzzes) { return vec4<f32>(albedo.rgb * stored3(on), albedo.a); }
 	let own = pow(max(albedo.rgb, vec3<f32>(0.0)), vec3<f32>(2.2)) * on * (1.0 - 0.5 * kind.y);
 	var back = lit.back * F.dim.w + glow;
-	if (!dull) { back += sheen(n, v.at, colour, kind.x, kind.y, past_all, faces) * day; }
+	if (!dull) { back += sheen(n, v.at, colour, kind.x, kind.y, past_all, faces, left_) * day; }
+	if (fuzzes) { back += fuzzy(n, v.at, fuzz, wool, round, (1.0 - D.light.w) * d, turns) * day + lit.on * F.dim.w * fuzzy(n, v.at, fuzz, wool, 1.0, 0.0, turns); }
 	var a = albedo.a;
 	var sum = own + back;
 	if (pane) {
@@ -420,6 +471,36 @@ fn vs_sun(@location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @location
 fn fs_sun(v: S) {
 	if (textureSample(image, samp, v.uv).a * v.alpha < 0.5) { discard; }
 }
+
+// as the camera sees it, for contact.odin: which way it looks, and depth
+struct T {
+	@builtin(position) pos: vec4<f32>,
+	@location(0) uv: vec2<f32>,
+	@location(1) alpha: f32,
+	@location(2) normal: vec3<f32>,
+}
+
+@vertex
+fn vs_faces(@location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>, @location(3) colour: vec4<f32>) -> T {
+	var at = D.mvp * vec4<f32>(pos, 1.0);
+	// the looks may reach a little beyond the scene's picture
+	at.x = F.contact.y * (at.x + at.w) - at.w;
+	at.y = F.contact.z * (at.y - at.w) + at.w;
+	return T(at, uv, colour.a * D.tint.a, (D.turn * vec4<f32>(normal, 0.0)).xyz);
+}
+
+fn way(v: T, front: bool) -> vec4<f32> {
+	return vec4<f32>(v.normal / max(length(v.normal), 1e-20) * select(-0.5, 0.5, front) + 0.5, 1.0);
+}
+
+@fragment
+fn fs_faces(v: T, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> { return way(v, front); }
+
+@fragment
+fn fs_faces_cut(v: T, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+	if (textureSample(image, samp, v.uv).a * v.alpha < 0.5) { discard; }
+	return way(v, front);
+}
 `
 
 Solid_Vertex :: struct {
@@ -429,6 +510,14 @@ Solid_Vertex :: struct {
 	colour: [4]u8, // straight alpha
 }
 #assert(size_of(Solid_Vertex) == 36)
+
+@(private)
+SOLID_ATTRIBUTES :: [4]wgpu.VertexAttribute{
+	{format = .Float32x3, offset = u64(offset_of(Solid_Vertex, pos)), shaderLocation = 0},
+	{format = .Float32x3, offset = u64(offset_of(Solid_Vertex, normal)), shaderLocation = 1},
+	{format = .Float32x2, offset = u64(offset_of(Solid_Vertex, uv)), shaderLocation = 2},
+	{format = .Unorm8x4, offset = u64(offset_of(Solid_Vertex, colour)), shaderLocation = 3},
+}
 
 Solid_Kind :: enum {
 	Opaque,    // its back faces are not drawn
@@ -479,6 +568,7 @@ DULL :: Shine{1, 0, 0, nil, 0}
 Solid_Surface :: struct {
 	group:  wgpu.BindGroup,
 	uneven: bool, // it has a normal map
+	fuzz:   [3]f32, // the light that hairs standing on it catch where one looks along it, as on wool; 0: it has none
 }
 
 @(private)
@@ -531,6 +621,7 @@ Solid :: struct {
 	surfaces:     wgpu.BindGroupLayout, // Solid_Surface's
 	even:         Solid_Surface, // of what has none
 	smooth:       wgpu.Sampler, // for those: near by not the texels as they are, or a bolt has steps
+	slanted:      wgpu.Sampler, // the same, and sharp where a surface is seen aslant: for a texture that asks for it
 	uniforms:     wgpu.Buffer, // of the items
 	room:         int, // items the uniforms hold
 	group:        wgpu.BindGroup,
@@ -538,6 +629,8 @@ Solid :: struct {
 	how:          Frame_Params, // what is in it, of a frame with shadows
 	shadow:       Shadow,
 	lamp:         Lamps,
+	contact:      Contact,
+	over:         wgpu.RenderPipeline, // solid_haze's: into a picture with one place a pixel
 	ready:        bool, // the items are on the GPU, shapes among them
 	shape_vb:     wgpu.Buffer,
 	shape_bytes:  u64,
@@ -545,7 +638,11 @@ Solid :: struct {
 	params:       [dynamic][SOLID_STRIDE]u8,
 }
 
-solid_init :: proc(g: ^gpu.Device) -> (s: Solid, ok: bool) {
+// samples: how many places of a pixel solid_draw's pass looks at, 1 or 4. With 4
+// edges are smooth; that pass then has to be drawn into a Smooth (target.odin), and
+// whatever else draws into it has to have as many. All other passes stay as they are.
+solid_init :: proc(g: ^gpu.Device, samples: u32 = 1) -> (s: Solid, ok: bool) {
+	assert(samples == 1 || samples == 4, "WebGPU has one sample or four")
 	s.module = wgpu.DeviceCreateShaderModule(g.device, &{label = "solid.wgsl", nextInChain = &wgpu.ShaderSourceWGSL{sType = .ShaderSourceWGSL, code = SOLID_WGSL}})
 	params := [2]wgpu.BindGroupLayoutEntry{
 		{binding = 0, visibility = {.Vertex, .Fragment}, buffer = {type = .Uniform, hasDynamicOffset = true, minBindingSize = size_of(Item_Params)}},
@@ -559,12 +656,8 @@ solid_init :: proc(g: ^gpu.Device) -> (s: Solid, ok: bool) {
 	s.bgl[1] = wgpu.DeviceCreateBindGroupLayout(g.device, &{label = "solid texture", entryCount = len(texture), entries = &texture[0]})
 	s.light = FLAT
 	s.frame = wgpu.DeviceCreateBuffer(g.device, &{label = "solid frame", usage = {.Uniform, .CopyDst}, size = size_of(Frame_Params)})
-	attributes := [?]wgpu.VertexAttribute{
-		{format = .Float32x3, offset = u64(offset_of(Solid_Vertex, pos)), shaderLocation = 0},
-		{format = .Float32x3, offset = u64(offset_of(Solid_Vertex, normal)), shaderLocation = 1},
-		{format = .Float32x2, offset = u64(offset_of(Solid_Vertex, uv)), shaderLocation = 2},
-		{format = .Unorm8x4, offset = u64(offset_of(Solid_Vertex, colour)), shaderLocation = 3},
-	}
+	attributes := SOLID_ATTRIBUTES
+	contact_none(g, &s.contact)
 	if !shadow_init(g, &s, attributes[:]) {
 		fmt.eprintln("solid: no pipeline for shadows (the error is printed above)")
 		return s, false
@@ -586,9 +679,10 @@ solid_init :: proc(g: ^gpu.Device) -> (s: Solid, ok: bool) {
 		color = {operation = .Add, srcFactor = .SrcAlpha, dstFactor = .OneMinusSrcAlpha},
 		alpha = {operation = .Add, srcFactor = .One, dstFactor = .OneMinusSrcAlpha},
 	}
-	for &p, kind in s.pipelines do if kind != .Stand_In { // shadow.odin has that
+	make :: proc(g: ^gpu.Device, s: ^Solid, kind: Solid_Kind, samples: u32, over: ^wgpu.BlendState) -> wgpu.RenderPipeline {
+		attributes := SOLID_ATTRIBUTES
 		see_through := kind == .Blend || kind == .Lines
-		p = wgpu.DeviceCreateRenderPipeline(g.device, &{
+		return wgpu.DeviceCreateRenderPipeline(g.device, &{
 			label = "solid", layout = s.pl,
 			vertex = {
 				module = s.module, entryPoint = "vs_main", bufferCount = 1,
@@ -596,19 +690,27 @@ solid_init :: proc(g: ^gpu.Device) -> (s: Solid, ok: bool) {
 			},
 			fragment = &{
 				module = s.module, entryPoint = "fs_main" if see_through else "fs_cut", targetCount = 1,
-				targets = &wgpu.ColorTargetState{format = g.config.format, blend = &over if see_through else nil, writeMask = wgpu.ColorWriteMaskFlags_All},
+				targets = &wgpu.ColorTargetState{format = g.config.format, blend = over if see_through else nil, writeMask = wgpu.ColorWriteMaskFlags_All},
 			},
 			primitive = {topology = .LineList if kind == .Lines else .TriangleList, frontFace = .CCW, cullMode = .Back if kind == .Opaque || kind == .Blend else .None},
 			depthStencil = &{
 				format = DEPTH_FORMAT, depthWriteEnabled = .False if kind == .Blend else .True, depthCompare = .LessEqual,
 				stencilFront = {compare = .Always}, stencilBack = {compare = .Always},
 			},
-			multisample = {count = 1, mask = 0xFFFFFFFF},
+			multisample = {count = samples, mask = 0xFFFFFFFF},
 		})
+	}
+	for &p, kind in s.pipelines do if kind != .Stand_In { // shadow.odin has that
+		p = make(g, &s, kind, samples, &over)
 		if p == nil {
 			fmt.eprintln("solid: no pipeline (the error is printed above)")
 			return s, false
 		}
+	}
+	s.over = make(g, &s, .Blend, 1, &over)
+	if s.over == nil {
+		fmt.eprintln("solid: no pipeline for haze (the error is printed above)")
+		return s, false
 	}
 	// repeated; near by the texels as they are, from afar their averages
 	// (solid_mips), so that a pixel covering many shows what they come to and
@@ -622,6 +724,10 @@ solid_init :: proc(g: ^gpu.Device) -> (s: Solid, ok: bool) {
 		label = "solid surface", addressModeU = .Repeat, addressModeV = .Repeat,
 		magFilter = .Linear, minFilter = .Linear, mipmapFilter = .Linear, lodMaxClamp = 32, maxAnisotropy = 1,
 	})
+	s.slanted = wgpu.DeviceCreateSampler(g.device, &{
+		label = "solid slanted", addressModeU = .Repeat, addressModeV = .Repeat,
+		magFilter = .Linear, minFilter = .Linear, mipmapFilter = .Linear, lodMaxClamp = 32, maxAnisotropy = 8,
+	})
 	s.even = solid_surface(g, &s, nil, nil)
 	return s, true
 }
@@ -632,6 +738,7 @@ solid_destroy :: proc(s: ^Solid) {
 	delete(s.params)
 	solid_surface_free(&s.even)
 	if s.smooth != nil do wgpu.SamplerRelease(s.smooth)
+	if s.slanted != nil do wgpu.SamplerRelease(s.slanted)
 	if s.surfaces != nil do wgpu.BindGroupLayoutRelease(s.surfaces)
 	solid_texture_free(&s.white)
 	gpu.release_buffer(s.shape_vb)
@@ -639,6 +746,8 @@ solid_destroy :: proc(s: ^Solid) {
 	gpu.release_buffer(s.frame)
 	shadow_destroy(&s.shadow)
 	lamps_destroy(&s.lamp)
+	contact_destroy(&s.contact)
+	if s.over != nil do wgpu.RenderPipelineRelease(s.over)
 	if s.group != nil do wgpu.BindGroupRelease(s.group)
 	if s.sampler != nil do wgpu.SamplerRelease(s.sampler)
 	for p in s.pipelines do if p != nil do wgpu.RenderPipelineRelease(p)
@@ -825,7 +934,9 @@ normal_halve :: proc(texels: [][2]i8, size: [2]u32) -> [2]u32 {
 }
 
 // shine: solid_shine's, normal: solid_normal's, glow: solid_texture's; nil or empty: none.
-solid_surface :: proc(g: ^gpu.Device, s: ^Solid, shine, normal: ^Solid_Texture, glow: ^Solid_Texture = nil) -> (m: Solid_Surface) {
+// fuzz: as Solid_Surface has it; for dark wool some 0.1. It can be changed any time.
+solid_surface :: proc(g: ^gpu.Device, s: ^Solid, shine, normal: ^Solid_Texture, glow: ^Solid_Texture = nil, fuzz := [3]f32{}) -> (m: Solid_Surface) {
+	m.fuzz = fuzz
 	m.uneven = normal != nil && normal.view != nil
 	e := [4]wgpu.BindGroupEntry{
 		{binding = 0, textureView = shine.view if shine != nil && shine.view != nil else s.white.view},
@@ -859,14 +970,16 @@ shine_halve :: proc(texels: [][2]u8, size: [2]u32) -> [2]u32 {
 }
 
 @(private = "file")
-texture_group :: proc(g: ^gpu.Device, s: ^Solid, t: ^Solid_Texture) {
+texture_group :: proc(g: ^gpu.Device, s: ^Solid, t: ^Solid_Texture, smooth := false) {
 	t.view = wgpu.TextureCreateView(t.texture, nil)
-	e := [2]wgpu.BindGroupEntry{{binding = 0, textureView = t.view}, {binding = 1, sampler = s.sampler}}
+	e := [2]wgpu.BindGroupEntry{{binding = 0, textureView = t.view}, {binding = 1, sampler = s.slanted if smooth else s.sampler}}
 	t.group = wgpu.DeviceCreateBindGroup(g.device, &{label = "solid texture", layout = s.bgl[1], entryCount = len(e), entries = &e[0]})
 }
 
-// w x h texels, straight alpha.
-solid_texture :: proc(g: ^gpu.Device, s: ^Solid, w, h: u32, texels: [][4]u8) -> (t: Solid_Texture) {
+// w x h texels, straight alpha. smooth: near by not the texels as they are but what
+// lies between them, and sharp where it is seen aslant: for cloth, faces, photographs;
+// not for what was drawn texel by texel.
+solid_texture :: proc(g: ^gpu.Device, s: ^Solid, w, h: u32, texels: [][4]u8, smooth := false) -> (t: Solid_Texture) {
 	assert(len(texels) >= int(w * h))
 	for c in texels[:w * h] do if c.a < 128 {
 		t.cut = true
@@ -883,7 +996,7 @@ solid_texture :: proc(g: ^gpu.Device, s: ^Solid, w, h: u32, texels: [][4]u8) -> 
 	}
 	write(g, t.texture, 0, {w, h, texels})
 	for m, i in mips do write(g, t.texture, i + 1, m)
-	texture_group(g, s, &t)
+	texture_group(g, s, &t, smooth)
 	return
 }
 
@@ -909,11 +1022,11 @@ solid_add :: proc(s: ^Solid, m: Solid_Mesh, view_proj, world: Mat4, kind := Soli
 		kind = kind, mesh = m, texture = texture.group if textured else s.white.group,
 		shine = shine.maps.group if mapped else s.even.group,
 		cut = textured && texture.cut || tint.a < 1,
-	}, view_proj, world, light, tint, shine)
+	}, view_proj, world, light, tint, shine, shine.maps.fuzz if mapped else 0)
 }
 
 @(private = "file")
-add_item :: proc(s: ^Solid, item: Item, view_proj, world: Mat4, light: Light, tint: [4]f32, shine := DULL) {
+add_item :: proc(s: ^Solid, item: Item, view_proj, world: Mat4, light: Light, tint: [4]f32, shine := DULL, fuzz := [3]f32{}) {
 	item := item
 	item.lit = light.ambient < 1
 	item.haze = light == HAZE
@@ -929,6 +1042,7 @@ add_item :: proc(s: ^Solid, item: Item, view_proj, world: Mat4, light: Light, ti
 		shine = {shine.rough, shine.metal, shine.bump.x, shine.bump.y},
 	}
 	for c, i in shine.glow do params.turn[3, i] = c
+	for c, i in fuzz do params.turn[i, 3] = c // times a normal's w, which is 0
 	slot: [SOLID_STRIDE]u8
 	(^Item_Params)(&slot)^ = params
 	append(&s.items, item)
